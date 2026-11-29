@@ -1707,7 +1707,10 @@ async fn delete_clip_in_database(db: &Database, id: &str, hard_delete: bool) -> 
     crate::clipboard::reset_capture_dedup();
     db.search_index.remove(id);
     // The clip is still in the rolling backup until that is replaced, and a
-    // deleted password must not come back through corruption recovery.
+    // deleted password must not come back through corruption recovery. This
+    // only covers a hard delete. A soft-deleted row is still in the database
+    // with is_deleted = 1, so the next snapshot copies it into the backup again
+    // until it is hard-deleted (Clear history, Remove duplicates, retention).
     db.purge_rolling_backup().await;
     Ok(())
 }
@@ -2921,10 +2924,12 @@ async fn clear_history_in_database(db: &Database, preserve_kept: bool) -> Result
     let (deleted, image_paths) = clear_clips_in_pool(&db.pool, preserve_kept).await?;
     remove_clip_image_files(&db.image_dir, image_paths);
     crate::clipboard::reset_capture_dedup();
+    // Clear unpinned that removed nothing has nothing to purge, and the
+    // backup is the only recovery copy of the history the user kept.
     if deleted > 0 || !preserve_kept {
         db.search_index.invalidate();
+        db.purge_rolling_backup().await;
     }
-    db.purge_rolling_backup().await;
     Ok(deleted)
 }
 
@@ -6903,6 +6908,28 @@ mod tests {
             database.pool.close().await;
             let _ = std::fs::remove_dir_all(directory);
         }
+    }
+
+    /// Clear unpinned that finds nothing to remove leaves the backup, the only
+    /// recovery copy of what the user kept, in place.
+    #[tokio::test]
+    async fn clear_unpinned_that_removes_nothing_keeps_the_rolling_backup() {
+        let (database, directory) = on_disk_database().await;
+        sqlx::query("INSERT INTO folders (id, name) VALUES (3, 'Kept')")
+            .execute(&database.pool)
+            .await
+            .expect("folder should insert");
+        insert_aged_text(&database, "filed", 1, Some(3), 0).await;
+        let backup = write_stale_backup(&directory);
+
+        let deleted = clear_history_in_database(&database, true)
+            .await
+            .expect("clear should succeed");
+
+        assert_eq!(deleted, 0);
+        assert!(backup.exists(), "nothing was cleared, so nothing is purged");
+        database.pool.close().await;
+        let _ = std::fs::remove_dir_all(directory);
     }
 
     /// Retention is not a user delete. It leaves the recovery copy alone.

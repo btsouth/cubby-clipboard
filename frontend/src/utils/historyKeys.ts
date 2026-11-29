@@ -7,7 +7,7 @@ export type HistoryListKeyAction = 'move-selection' | 'copy-selected' | 'delete-
  * What a key press in the History window does to the clip list, given where
  * the keyboard focus is.
  *
- * - Up and Down move the selection from anywhere the arrows are not already in
+ * - Up and Down, with no modifier, move the selection from anywhere the arrows are not already in
  *   use, the search field included. They used to work only while the list
  *   itself had focus, which nothing gave it on open, so the footer's "Select"
  *   hint did nothing until the list was clicked. The focused list handles its
@@ -20,12 +20,14 @@ export type HistoryListKeyAction = 'move-selection' | 'copy-selected' | 'delete-
  *   In the search field it is a text-editing key.
  */
 export function historyListKeyAction(
-  event: { key: string; altKey?: boolean },
+  event: { key: string; altKey?: boolean; ctrlKey?: boolean; metaKey?: boolean; shiftKey?: boolean },
   target: Pick<KeyboardTargetState, 'isInteractive' | 'isSearch' | 'usesArrowKeys'>,
   isClipListFocusOwner: boolean
 ): HistoryListKeyAction {
   if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
-    if (event.altKey) return null;
+    // With a modifier the arrows are text keys (Shift selects, Ctrl moves by
+    // paragraph) or belong to the system, so they are left alone.
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return null;
     return target.isSearch || !target.usesArrowKeys ? 'move-selection' : null;
   }
   if (event.key === 'Enter') {
@@ -54,7 +56,7 @@ export interface HistoryListKeyContext {
  * search field, Enter pressing something else).
  */
 export function applyHistoryListKey(
-  event: { key: string; altKey?: boolean; shiftKey?: boolean },
+  event: { key: string; altKey?: boolean; ctrlKey?: boolean; metaKey?: boolean; shiftKey?: boolean },
   target: Pick<KeyboardTargetState, 'isInteractive' | 'isSearch' | 'usesArrowKeys'>,
   isClipListFocusOwner: boolean,
   list: HistoryListKeyContext

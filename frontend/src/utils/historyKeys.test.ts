@@ -10,7 +10,11 @@ function element(html: string): Element {
   return host.firstElementChild as Element;
 }
 
-function action(key: string, target: Element, extra: { altKey?: boolean } = {}) {
+function action(
+  key: string,
+  target: Element,
+  extra: { altKey?: boolean; ctrlKey?: boolean; metaKey?: boolean; shiftKey?: boolean } = {}
+) {
   return historyListKeyAction(
     { key, ...extra },
     classifyKeyboardTarget(target, SEARCH),
@@ -60,6 +64,17 @@ describe('historyListKeyAction', () => {
       expect(action('Enter', control)).toBeNull();
       expect(action('Delete', control)).toBeNull();
     }
+  });
+
+  it('leaves modified arrows to the search text, so Shift+Up can select it', () => {
+    const search = element('<input data-el="history-search-input" />');
+    for (const modifier of ['shiftKey', 'ctrlKey', 'metaKey', 'altKey'] as const) {
+      expect(action('ArrowUp', search, { [modifier]: true })).toBeNull();
+      expect(action('ArrowDown', search, { [modifier]: true })).toBeNull();
+      expect(action('ArrowDown', document.body, { [modifier]: true })).toBeNull();
+    }
+    // Shift still means plain text on Enter.
+    expect(action('Enter', search, { shiftKey: true })).toBe('copy-selected');
   });
 
   it('ignores Alt+arrow and unrelated keys', () => {
