@@ -175,6 +175,9 @@ pub(crate) const IMAGE_EXPIRED_ERROR: &str =
 pub(crate) const IMAGE_MISSING_ERROR: &str =
     "This image's original file is missing. Only its thumbnail remains.";
 
+/// Returned for an image clip with no original and no stored image at all.
+const IMAGE_CONTENT_MISSING_ERROR: &str = "Image content missing";
+
 fn find_case_insensitive(haystack: &str, needle: &str) -> Option<(usize, usize)> {
     let folded_needle = needle.to_lowercase();
     if folded_needle.is_empty() {
@@ -802,7 +805,24 @@ pub async fn migrate_clip_format_model(db: &Database) -> Result<u64, String> {
             load_clip_formats(db, &clip.uuid).await?
         };
         let full_image = if clip.clip_type == "image" {
-            Some(load_full_image_content(db, clip).await?)
+            match load_full_image_content(db, clip).await {
+                Ok(original) => Some(original),
+                // A missing or expired original hashes its thumbnail, as this
+                // migration always did. Startup panics on an error here, so one
+                // bad row must not keep the whole history from opening.
+                Err(error)
+                    if error == IMAGE_MISSING_ERROR
+                        || error == IMAGE_EXPIRED_ERROR
+                        || error == IMAGE_CONTENT_MISSING_ERROR =>
+                {
+                    log::warn!(
+                        "STORAGE: Clip {} has no full image; keying it by its thumbnail",
+                        clip.uuid
+                    );
+                    None
+                }
+                Err(error) => return Err(error),
+            }
         } else {
             None
         };
@@ -890,7 +910,7 @@ pub(crate) async fn load_full_image_content(
         };
     }
 
-    Err("Image content missing".to_string())
+    Err(IMAGE_CONTENT_MISSING_ERROR.to_string())
 }
 
 async fn load_clip_formats(
@@ -6246,6 +6266,67 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(image_hash, database.crypto.keyed_hash(b"image\0png bytes"));
+    }
+
+    /// An old database where one image's original is gone, and one has
+    /// expired, must still finish the migration (startup panics otherwise).
+    /// Those clips are keyed by their thumbnail, the fallback this migration
+    /// used before missing originals became an error.
+    #[tokio::test]
+    async fn format_model_migration_keys_a_missing_or_expired_original_by_its_thumbnail() {
+        let database = test_database().await;
+        for (uuid, expired, thumbnail) in [
+            ("missing", 0, b"missing thumb".as_slice()),
+            ("expired", 1, b"expired thumb".as_slice()),
+        ] {
+            sqlx::query(
+                r#"
+                INSERT INTO clips
+                    (uuid, clip_type, content, text_preview, content_hash, full_image_expired)
+                VALUES (?, 'image', ?, ?, 'old-hash', ?)
+                "#,
+            )
+            .bind(uuid)
+            .bind(database.crypto.encrypt(thumbnail).unwrap())
+            .bind(database.crypto.encrypt_text("Image").unwrap())
+            .bind(expired)
+            .execute(&database.pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                r#"
+                INSERT INTO clip_images
+                    (clip_uuid, full_content, file_path, file_size, storage_kind, mime_type)
+                VALUES (?, x'', ?, 10, 'encrypted_file', 'image/png')
+                "#,
+            )
+            .bind(uuid)
+            .bind(
+                database
+                    .image_dir
+                    .join(format!("{uuid}.cubby"))
+                    .to_string_lossy()
+                    .to_string(),
+            )
+            .execute(&database.pool)
+            .await
+            .unwrap();
+        }
+
+        assert_eq!(migrate_clip_format_model(&database).await, Ok(2));
+        for (uuid, thumbnail) in [
+            ("missing", b"missing thumb".as_slice()),
+            ("expired", b"expired thumb".as_slice()),
+        ] {
+            let hash: String = sqlx::query_scalar("SELECT content_hash FROM clips WHERE uuid = ?")
+                .bind(uuid)
+                .fetch_one(&database.pool)
+                .await
+                .unwrap();
+            let mut material = b"image\0".to_vec();
+            material.extend_from_slice(thumbnail);
+            assert_eq!(hash, database.crypto.keyed_hash(&material), "{uuid}");
+        }
     }
 
     #[tokio::test]
