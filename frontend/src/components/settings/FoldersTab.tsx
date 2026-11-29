@@ -71,7 +71,7 @@ export function FoldersTab() {
       <PaneHeader
         title={'Folders'}
         subtitle={
-          'Group clips into folders you can jump to. Clips in a folder are kept until you delete them.'
+          'Group clips into folders you can jump to. Clips are kept while they are in a folder. Deleting a folder takes its clips out of it.'
         }
       />
       <section>
