@@ -3173,12 +3173,23 @@ async fn process_clipboard_snapshot(
     );
 }
 
+/// What forget-on-clear needs to know about its target: pinned, soft-deleted,
+/// and filed in a folder.
+const FORGET_LOOKUP_SQL: &str =
+    "SELECT is_pinned, is_deleted, folder_id IS NOT NULL FROM clips WHERE uuid = ?";
+
+/// The forget-on-clear hard delete. A clip the user pinned or filed in a folder
+/// is kept, even when that happened inside the forget window, and even for a
+/// revived soft-deleted row that kept its `folder_id`.
+const FORGET_DELETE_SQL: &str =
+    "DELETE FROM clips WHERE uuid = ? AND is_pinned = 0 AND folder_id IS NULL";
+
 /// Forget the last capture when the clipboard is cleared shortly afterward.
 ///
 /// Password-manager browser extensions copy into chrome.exe/msedge.exe (so the
 /// ignored-apps list cannot help) and almost always empty the clipboard a few
 /// seconds later. Only empty/clear events trigger this — never a new non-empty
-/// copy. Pinned items are never removed.
+/// copy. Pinned items, and items filed in a folder, are never removed.
 async fn process_clipboard_clear(
     app: AppHandle,
     db: Arc<Database>,
@@ -3259,24 +3270,18 @@ async fn process_clipboard_clear(
     // not forget the password that was still in history (SBS-831).
     let uuid = recent.uuid.clone();
     let lookup = ForgetClipLookup::from_query(
-        sqlx::query_as::<_, (i64, i64)>(
-            r#"
-            SELECT is_pinned, is_deleted
-            FROM clips
-            WHERE uuid = ?
-            "#,
-        )
+        sqlx::query_as::<_, (i64, i64, i64)>(FORGET_LOOKUP_SQL)
         .bind(&uuid)
         .fetch_optional(pool)
         .await,
         recent,
     );
 
-    let (is_pinned, is_deleted, recent) = match lookup {
+    let (is_pinned, is_deleted, in_folder, recent) = match lookup {
         ForgetClipLookup::Found {
-            row: (is_pinned, is_deleted),
+            row: (is_pinned, is_deleted, in_folder),
             taken,
-        } => (is_pinned, is_deleted, taken),
+        } => (is_pinned, is_deleted, in_folder, taken),
         ForgetClipLookup::AlreadyGone => {
             log::debug!(
                 "CLIPBOARD: Clear sequence {} — recent capture {} already gone",
@@ -3303,6 +3308,15 @@ async fn process_clipboard_clear(
         );
         // Keep tracking so a later clear after unpin is not required; pinned
         // items stay forever under this policy.
+        return;
+    }
+    if in_folder != 0 {
+        // Filing a clip is the user keeping it, the same as a pin.
+        log::info!(
+            "CLIPBOARD: Clear sequence {} — keeping capture {} filed in a folder",
+            sequence,
+            recent.uuid
+        );
         return;
     }
     if is_deleted != 0 {
@@ -3339,10 +3353,11 @@ async fn process_clipboard_clear(
             }
         };
 
-    // Guarded delete: re-check is_pinned in the same statement so a pin that
-    // lands between the earlier SELECT and this DELETE cannot leave orphan
-    // file/index cleanup for a still-present clip (TOCTOU).
-    let deleted = match sqlx::query(r#"DELETE FROM clips WHERE uuid = ? AND is_pinned = 0"#)
+    // Guarded delete: re-check the pin and the folder in the same statement so
+    // a pin or a Move to folder that lands between the earlier SELECT and this
+    // DELETE cannot leave orphan file/index cleanup for a still-present clip
+    // (TOCTOU).
+    let deleted = match sqlx::query(FORGET_DELETE_SQL)
         .bind(&recent.uuid)
         .execute(&mut *transaction)
         .await
@@ -5688,6 +5703,90 @@ mod tests {
             consecutive_dedup_decision(StoredOriginalLookup::Missing),
             ConsecutiveDedupDecision::Skip
         );
+    }
+
+    mod forget_on_clear_sql {
+        use super::super::{FORGET_DELETE_SQL, FORGET_LOOKUP_SQL};
+        use crate::database::Database;
+        use sqlx::sqlite::SqlitePoolOptions;
+        use std::sync::Arc;
+
+        async fn test_database() -> Database {
+            let pool = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect("sqlite::memory:")
+                .await
+                .expect("in-memory database should open");
+            let database = Database {
+                pool,
+                crypto: Arc::new(crate::crypto::CryptoManager::ephemeral()),
+                image_dir: std::env::temp_dir()
+                    .join(format!("cubby-forget-{}", uuid::Uuid::new_v4())),
+                search_index: Arc::new(crate::search_index::SearchIndex::default()),
+                db_path: None,
+            };
+            database.migrate().await.expect("migration should succeed");
+            database
+        }
+
+        /// A password copied and then filed in a folder inside the forget
+        /// window, or a revived row that kept its folder, is a clip the user
+        /// kept. The clear that follows must not hard-delete it.
+        #[tokio::test]
+        async fn forget_on_clear_keeps_pinned_and_foldered_clips() {
+            let database = test_database().await;
+            sqlx::query("INSERT INTO folders (id, name) VALUES (7, 'Keep')")
+                .execute(&database.pool)
+                .await
+                .expect("folder should insert");
+            for (uuid, pinned, folder) in [
+                ("loose", 0, None),
+                ("pinned", 1, None),
+                ("filed", 0, Some(7_i64)),
+            ] {
+                sqlx::query(
+                    r#"INSERT INTO clips (uuid, clip_type, content, text_preview, content_hash, is_pinned, folder_id)
+                       VALUES (?, 'text', x'31', ?, ?, ?, ?)"#,
+                )
+                .bind(uuid)
+                .bind(uuid)
+                .bind(format!("hash-{uuid}"))
+                .bind(pinned)
+                .bind(folder)
+                .execute(&database.pool)
+                .await
+                .expect("clip should insert");
+            }
+
+            let looked_up = |uuid: &'static str| {
+                let pool = database.pool.clone();
+                async move {
+                    sqlx::query_as::<_, (i64, i64, i64)>(FORGET_LOOKUP_SQL)
+                        .bind(uuid)
+                        .fetch_one(&pool)
+                        .await
+                        .expect("lookup should succeed")
+                }
+            };
+            assert_eq!(looked_up("loose").await, (0, 0, 0));
+            assert_eq!(looked_up("pinned").await, (1, 0, 0));
+            assert_eq!(looked_up("filed").await, (0, 0, 1));
+
+            for (uuid, expected) in [("pinned", 0), ("filed", 0), ("loose", 1)] {
+                let deleted = sqlx::query(FORGET_DELETE_SQL)
+                    .bind(uuid)
+                    .execute(&database.pool)
+                    .await
+                    .expect("delete should run")
+                    .rows_affected();
+                assert_eq!(deleted, expected, "{uuid}");
+            }
+            let left: Vec<String> = sqlx::query_scalar("SELECT uuid FROM clips ORDER BY uuid")
+                .fetch_all(&database.pool)
+                .await
+                .unwrap();
+            assert_eq!(left, ["filed", "pinned"]);
+        }
     }
 
     mod revive_expired_original {
