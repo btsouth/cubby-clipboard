@@ -20,7 +20,13 @@ export type HistoryListKeyAction = 'move-selection' | 'copy-selected' | 'delete-
  *   In the search field it is a text-editing key.
  */
 export function historyListKeyAction(
-  event: { key: string; altKey?: boolean; ctrlKey?: boolean; metaKey?: boolean; shiftKey?: boolean },
+  event: {
+    key: string;
+    altKey?: boolean;
+    ctrlKey?: boolean;
+    metaKey?: boolean;
+    shiftKey?: boolean;
+  },
   target: Pick<KeyboardTargetState, 'isInteractive' | 'isSearch' | 'usesArrowKeys'>,
   isClipListFocusOwner: boolean
 ): HistoryListKeyAction {
@@ -56,7 +62,13 @@ export interface HistoryListKeyContext {
  * search field, Enter pressing something else).
  */
 export function applyHistoryListKey(
-  event: { key: string; altKey?: boolean; ctrlKey?: boolean; metaKey?: boolean; shiftKey?: boolean },
+  event: {
+    key: string;
+    altKey?: boolean;
+    ctrlKey?: boolean;
+    metaKey?: boolean;
+    shiftKey?: boolean;
+  },
   target: Pick<KeyboardTargetState, 'isInteractive' | 'isSearch' | 'usesArrowKeys'>,
   isClipListFocusOwner: boolean,
   list: HistoryListKeyContext
