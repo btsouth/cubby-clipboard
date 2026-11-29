@@ -91,9 +91,10 @@ describe('applyHistoryListKey', () => {
     key: string,
     target: Element,
     selectedId: string | null,
-    extra: { shiftKey?: boolean; clips?: { id: string }[] } = {}
+    extra: { shiftKey?: boolean; clips?: { id: string }[]; rowsAreStale?: boolean } = {}
   ) {
     const list = {
+      rowsAreStale: extra.rowsAreStale,
       clips: extra.clips ?? clips,
       selectedId,
       select: vi.fn(),
@@ -139,6 +140,16 @@ describe('applyHistoryListKey', () => {
 
     const shifted = press('Enter', document.body, 'b', { shiftKey: true });
     expect(shifted.copy).toHaveBeenCalledExactlyOnceWith('b', true);
+  });
+
+  it('does not copy a row left over from the previous search', () => {
+    const search = element('<input data-el="history-search-input" />');
+    const stale = press('Enter', search, 'b', { rowsAreStale: true });
+    expect(stale.used).toBe(true);
+    expect(stale.copy).not.toHaveBeenCalled();
+
+    const current = press('Enter', search, 'b', { rowsAreStale: false });
+    expect(current.copy).toHaveBeenCalledExactlyOnceWith('b', false);
   });
 
   it('deletes the selected clip on Delete, but not from the search field', () => {

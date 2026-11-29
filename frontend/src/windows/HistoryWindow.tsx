@@ -113,6 +113,9 @@ export function HistoryWindow() {
   // refresh (clipboard change, window focus, post-edit reload) leaves a
   // correct page.
   const visibleFilterKeyRef = useRef<string | null>(null);
+  // The search the visible rows were loaded for. Enter from the search box
+  // waits until the rows match what is typed there.
+  const visibleQueryRef = useRef('');
   // A bulk Copy holds every selected body in memory while it runs; a second
   // click must not start a second fan-out over the same ids.
   const bulkCopyRunning = useRef(false);
@@ -196,6 +199,7 @@ export function HistoryWindow() {
         setClips((previous) => (append ? [...previous, ...data] : data));
         pageCursorRef.current = nextPageCursor(data, append ? pageCursorRef.current : null);
         visibleFilterKeyRef.current = filterKey;
+        visibleQueryRef.current = query;
         setHasMore(data.length === PAGE_SIZE);
         setLoadError(false);
         return 'applied';
@@ -216,6 +220,7 @@ export function HistoryWindow() {
           // The empty list now stands for this query, so retrying it is a
           // same-filter refresh rather than another filter change.
           visibleFilterKeyRef.current = filterKey;
+          visibleQueryRef.current = query;
         }
         if (!append) {
           setLoadError(true);
@@ -793,6 +798,7 @@ export function HistoryWindow() {
           select: setSelectedClipId,
           copy: handleCopy,
           remove: handleDelete,
+          rowsAreStale: visibleQueryRef.current !== searchQuery.trim(),
         }
       );
       if (used) event.preventDefault();

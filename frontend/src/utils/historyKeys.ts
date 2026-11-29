@@ -54,6 +54,11 @@ export interface HistoryListKeyContext {
   /** Shift+Enter copies as plain text. */
   copy: (id: string, plainText: boolean) => void;
   remove: (id: string) => void;
+  /**
+   * The visible rows were loaded for an older search than the one in the box.
+   * Enter then waits: the selected row may be one the new search drops.
+   */
+  rowsAreStale?: boolean;
 }
 
 /**
@@ -86,6 +91,8 @@ export function applyHistoryListKey(
   }
   if (action === null || list.selectedId === null) return false;
   if (action === 'copy-selected') {
+    // Still used, so Enter does nothing else while the results catch up.
+    if (list.rowsAreStale) return true;
     list.copy(list.selectedId, event.shiftKey === true);
   } else {
     list.remove(list.selectedId);
