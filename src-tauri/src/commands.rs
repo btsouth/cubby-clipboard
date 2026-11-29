@@ -767,7 +767,7 @@ pub async fn migrate_encrypted_storage(db: &Database) -> Result<u64, String> {
         transaction.commit().await.map_err(|e| e.to_string())?;
 
         if let (Some(old_path), Some((new_path, _))) = (old_image_path, &new_image_path) {
-            if old_path != *new_path {
+            if !is_same_image_file(&db.image_dir, &old_path, new_path) {
                 remove_clip_image_files(&db.image_dir, vec![old_path]);
             }
         }
@@ -781,6 +781,26 @@ pub async fn migrate_encrypted_storage(db: &Database) -> Result<u64, String> {
     .await
     .map_err(|e| e.to_string())?;
     Ok(migrated)
+}
+
+/// Whether deleting `old_path` would delete the original just written to
+/// `new_path`. A stale path from a copied portable folder resolves by file
+/// name into the current image directory, which is where the replacement was
+/// written under the same `{uuid}.cubby` name.
+fn is_same_image_file(image_dir: &std::path::Path, old_path: &str, new_path: &str) -> bool {
+    if old_path == new_path {
+        return true;
+    }
+    let Some(resolved) = crate::managed_image::resolve_clip_image_path(image_dir, old_path) else {
+        return false;
+    };
+    match (
+        resolved.canonicalize(),
+        std::path::Path::new(new_path).canonicalize(),
+    ) {
+        (Ok(old), Ok(new)) => old == new,
+        _ => resolved == std::path::Path::new(new_path),
+    }
 }
 
 pub async fn migrate_clip_format_model(db: &Database) -> Result<u64, String> {
@@ -6085,6 +6105,66 @@ mod tests {
 
         std::fs::remove_dir_all(&database.image_dir).unwrap();
         std::fs::remove_dir_all(external_dir).unwrap();
+    }
+
+    /// A portable folder that was copied, not moved, still names the old
+    /// copy. The migration reads it, writes `{uuid}.cubby` into the current
+    /// folder, and then cleans up the old path. That path resolves by name to
+    /// the replacement, which must not be the file deleted.
+    #[tokio::test]
+    async fn storage_migration_keeps_the_replacement_when_the_old_path_resolves_to_it() {
+        let database = test_database().await;
+        std::fs::create_dir_all(&database.image_dir).unwrap();
+        let old_dir = std::env::temp_dir()
+            .join(format!("cubby-copied-folder-{}", uuid::Uuid::new_v4()))
+            .join("images");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        let old_path = old_dir.join("copied-image.cubby");
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(4, 3)
+            .write_to(&mut png, image::ImageOutputFormat::Png)
+            .unwrap();
+        let png = png.into_inner();
+        std::fs::write(&old_path, &png).unwrap();
+
+        sqlx::query(
+            r#"
+            INSERT INTO clips (uuid, clip_type, content, text_preview, content_hash)
+            VALUES ('copied-image', 'image', x'', '[Image]', 'copied-image-sha')
+            "#,
+        )
+        .execute(&database.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            r#"
+            INSERT INTO clip_images (clip_uuid, full_content, file_path, file_size, storage_kind)
+            VALUES ('copied-image', x'', ?, ?, 'file')
+            "#,
+        )
+        .bind(old_path.to_string_lossy().to_string())
+        .bind(png.len() as i64)
+        .execute(&database.pool)
+        .await
+        .unwrap();
+
+        assert_eq!(migrate_encrypted_storage(&database).await.unwrap(), 1);
+        let migrated_path: String = sqlx::query_scalar(
+            "SELECT file_path FROM clip_images WHERE clip_uuid = 'copied-image'",
+        )
+        .fetch_one(&database.pool)
+        .await
+        .unwrap();
+        let replacement = std::fs::read(&migrated_path)
+            .expect("the replacement original must survive the cleanup");
+        assert_eq!(database.crypto.decrypt(&replacement).unwrap(), png);
+        assert!(
+            old_path.exists(),
+            "a file outside the image folder is never deleted"
+        );
+
+        std::fs::remove_dir_all(&database.image_dir).unwrap();
+        std::fs::remove_dir_all(old_dir.parent().unwrap()).unwrap();
     }
 
     #[test]
