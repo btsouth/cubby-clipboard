@@ -2,6 +2,29 @@
 
 All notable Cubby Clipboard changes are documented here. PastePaw entries below Cubby's first beta are retained as upstream history and attribution.
 
+## v1.3.10
+
+### Fixed
+- Clips filed in a folder are kept. Retention no longer ages them out or counts them against the item limit, and Clear unpinned leaves them alone.
+- Deleted clips and cleared history no longer linger in the history backup file. A fresh backup is written about 30 seconds later.
+- History imported from Ditto or a backup gets the full keep for window instead of being aged out right away.
+- Image clips in a portable install keep working after the portable folder is moved.
+- Pasting an image whose original file is missing now shows an error instead of pasting a small thumbnail.
+- Forget on clear only removes the clip that was just copied, not an older kept copy of the same thing.
+- Pressing the paste key twice quickly no longer pastes twice.
+- Clicking a button in the flyout no longer takes keyboard control away from the list, and the flyout order updates after a paste.
+- In History, the arrow keys work as soon as the window opens, and Down and Enter work from the search box.
+- The More actions button only shows where it opens a menu.
+- Search matches every word in any order (use quotes to keep a phrase together) and shows a snippet when the match is further into the clip.
+- Rescan text no longer leaves an image stuck in pending when it already has text.
+
+### Changed
+- Very large images (over 48 megapixels or 16,384 pixels on a side) are no longer captured.
+- Text clips now age by the later of when they were copied and when they were last used, as images already did.
+
+### Security
+- Updated dependencies, including fixes for RustSec advisories in url and cookie.
+
 ## v1.3.9
 
 ### Fixed
