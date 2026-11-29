@@ -28,9 +28,46 @@ pub(crate) fn is_managed_image_path(image_dir: &Path, file_path: &str) -> bool {
 /// Split by hand rather than with `Path::file_name` so a path recorded on
 /// Windows (`E:\Cubby\data\images\x.cubby`) resolves the same way under any
 /// host the tests run on.
+///
+/// The name is joined onto `image_dir`, so it has to be one plain file name
+/// under Windows rules, whatever the host. Refused:
+/// - any `:`. `C:x.cubby` is a drive-relative path, and `Path::join` on Windows
+///   replaces `image_dir` with it, so the delete would reach a file in the
+///   current directory of drive C. `x.cubby:s` names an alternate data stream.
+/// - a trailing dot or space, which Win32 strips, so the file opened is not
+///   the one the name spells.
+/// - a reserved device name (`NUL`, `CON`, `COM1`, ...), which Win32 opens as
+///   a device in any directory, with or without an extension.
 fn stored_file_name(file_path: &str) -> Option<&str> {
     let name = file_path.rsplit(['/', '\\']).next()?;
-    (!name.is_empty() && name != "." && name != "..").then_some(name)
+    if name.is_empty() || name == "." || name == ".." || name.contains(':') {
+        return None;
+    }
+    if name.ends_with(['.', ' ']) || is_reserved_device_name(name) {
+        return None;
+    }
+    // The host's own parser must agree it is a single normal component.
+    let mut components = Path::new(name).components();
+    match (components.next(), components.next()) {
+        (Some(std::path::Component::Normal(only)), None) if only == name => Some(name),
+        _ => None,
+    }
+}
+
+fn is_reserved_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
+    let upper = stem.to_ascii_uppercase();
+    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") {
+        return true;
+    }
+    // COM1-COM9 and LPT1-LPT9, including the superscript digits Win32 also
+    // treats as device names.
+    let mut chars = stem.chars();
+    let prefix: String = chars.by_ref().take(3).collect::<String>().to_ascii_uppercase();
+    let digit: Vec<char> = chars.collect();
+    (prefix == "COM" || prefix == "LPT")
+        && digit.len() == 1
+        && matches!(digit[0], '1'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}')
 }
 
 /// Where the original named by `clip_images.file_path` lives today.
@@ -45,11 +82,19 @@ fn stored_file_name(file_path: &str) -> Option<&str> {
 /// file of that name exists inside it. The result is always inside `image_dir`,
 /// so resolving never widens what the delete guard below may unlink (SBS-987).
 pub(crate) fn resolve_clip_image_path(image_dir: &Path, file_path: &str) -> Option<PathBuf> {
-    // An empty path has no parent and no file name, so it resolves to nothing.
+    // An empty path has no file name, so it resolves to nothing. The name is
+    // checked even for a path in `image_dir`: `images\x.cubby:s` has that
+    // parent and names a stream, and `images\NUL` is the null device.
+    let name = stored_file_name(file_path)?;
     if is_managed_image_path(image_dir, file_path) {
         return Some(PathBuf::from(file_path));
     }
-    let relocated = image_dir.join(stored_file_name(file_path)?);
+    let relocated = image_dir.join(name);
+    // Belt and braces: whatever the name was, the result must sit directly in
+    // `image_dir`.
+    if relocated.parent() != Some(image_dir) {
+        return None;
+    }
     relocated.is_file().then_some(relocated)
 }
 
@@ -298,6 +343,93 @@ mod tests {
             resolve_clip_image_path(&image_dir, &missing.to_string_lossy()).as_deref(),
             Some(missing.as_path())
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Names Win32 does not treat as a plain file in `image_dir` must never be
+    /// resolved, even when a file spelled that way is sitting there. On Linux
+    /// each of these is an ordinary file name, so the files are created and the
+    /// guard has to refuse them by Windows rules, not by the host's parser.
+    #[test]
+    fn names_windows_would_resolve_elsewhere_are_refused() {
+        let root = unique_root();
+        let image_dir = root.join("images");
+        std::fs::create_dir_all(&image_dir).unwrap();
+        std::fs::write(image_dir.join("3f2a.cubby"), b"real original").unwrap();
+
+        let refused = [
+            "C:evil.cubby",
+            "E:\\Cubby\\data\\images\\C:evil.cubby",
+            "3f2a.cubby:hidden",
+            "3f2a.cubby.",
+            "3f2a.cubby ",
+            "NUL",
+            "nul.cubby",
+            "CON.cubby",
+            "com1.cubby",
+            "LPT9",
+            "COM\u{b9}.cubby",
+        ];
+        for name in refused {
+            #[cfg(not(windows))]
+            {
+                let file = name.rsplit(['/', '\\']).next().unwrap();
+                std::fs::write(image_dir.join(file), b"decoy").unwrap();
+            }
+            assert_eq!(
+                resolve_clip_image_path(&image_dir, name),
+                None,
+                "{name:?} is not a plain file name under Windows rules"
+            );
+        }
+        remove_clip_image_files(&image_dir, refused.iter().map(|n| n.to_string()).collect());
+        #[cfg(not(windows))]
+        for name in refused {
+            let file = name.rsplit(['/', '\\']).next().unwrap();
+            assert!(image_dir.join(file).exists(), "{name:?} must not be deleted");
+        }
+        assert!(image_dir.join("3f2a.cubby").exists());
+
+        // Ordinary names that only look close stay usable.
+        for name in ["console.cubby", "com10.cubby", "nul-3f2a.cubby", "a.b.cubby"] {
+            std::fs::write(image_dir.join(name), b"ok").unwrap();
+            assert_eq!(
+                resolve_clip_image_path(&image_dir, &format!("E:\\old\\{name}")).as_deref(),
+                Some(image_dir.join(name).as_path()),
+                "{name:?} is a plain file name"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The Windows failure itself: `image_dir.join("D:x")` is the file `x` in
+    /// the current directory of drive D, outside `image_dir`. A stored value
+    /// shaped like that must not resolve to, or delete, that file.
+    #[cfg(windows)]
+    #[test]
+    fn a_drive_relative_name_does_not_reach_the_current_directory() {
+        let root = unique_root();
+        let image_dir = root.join("images");
+        std::fs::create_dir_all(&image_dir).unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        let drive = match cwd.components().next() {
+            Some(std::path::Component::Prefix(prefix)) => match prefix.kind() {
+                std::path::Prefix::Disk(letter) => letter as char,
+                _ => return,
+            },
+            _ => return,
+        };
+        let name = format!("cubby-drive-relative-{}.cubby", std::process::id());
+        let victim = cwd.join(&name);
+        std::fs::write(&victim, b"do-not-delete").unwrap();
+        let stored = format!("{drive}:{name}");
+
+        // Proves the hazard is real on this host.
+        assert!(!image_dir.join(&stored).starts_with(&image_dir));
+        assert_eq!(resolve_clip_image_path(&image_dir, &stored), None);
+        remove_clip_image_files(&image_dir, vec![stored]);
+        assert!(victim.exists(), "a file outside image_dir must survive");
+        let _ = std::fs::remove_file(&victim);
         let _ = std::fs::remove_dir_all(&root);
     }
 
