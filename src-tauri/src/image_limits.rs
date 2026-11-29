@@ -81,6 +81,18 @@ pub(crate) fn exceeds_decode_limits(bytes: &[u8]) -> bool {
         return true;
     }
     declared_dimensions(bytes).is_ok_and(|(width, height)| check_dimensions(width, height).is_err())
+        || declared_decoded_bytes(bytes).is_some_and(|total| total > MAX_DECODE_ALLOCATION_BYTES)
+}
+
+/// The decoded buffer size a PNG header asks for, which depends on its color
+/// type and bit depth as well as its dimensions: a 16-bit RGBA image within the
+/// pixel limit can still be over the allocation cap. `None` when the header
+/// cannot be read as PNG, the only format this decoder build reads.
+fn declared_decoded_bytes(bytes: &[u8]) -> Option<u64> {
+    use image::ImageDecoder;
+    image::codecs::png::PngDecoder::new(Cursor::new(bytes))
+        .ok()
+        .map(|decoder| decoder.total_bytes())
 }
 
 /// Decode an encoded image, refusing one that is over the limits before any
@@ -288,6 +300,10 @@ mod tests {
     fn a_deep_image_within_the_pixel_limit_is_stopped_by_the_allocation_cap() {
         let deep = png_declaring_depth(8000, 5000, 16);
         assert_eq!(encoded_dimensions(&deep), Ok((8000, 5000)));
+        // Callers that skip what they cannot decode (the storage migration's
+        // thumbnail) must see it as too large, not try it and fail.
+        assert!(exceeds_decode_limits(&deep));
+        assert!(!exceeds_decode_limits(&png_declaring_depth(8000, 5000, 8)));
 
         let error = decode_within_limits(&deep).unwrap_err().to_lowercase();
         assert!(
