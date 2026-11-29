@@ -816,8 +816,7 @@ pub async fn migrate_clip_format_model(db: &Database) -> Result<u64, String> {
                         || error == IMAGE_CONTENT_MISSING_ERROR =>
                 {
                     log::warn!(
-                        "STORAGE: Clip {} has no full image; keying it by its thumbnail",
-                        clip.uuid
+                        "STORAGE: An image clip has no full image; keying it by its thumbnail"
                     );
                     None
                 }
@@ -6325,18 +6324,18 @@ mod tests {
         }
 
         assert_eq!(migrate_clip_format_model(&database).await, Ok(2));
-        for (uuid, thumbnail) in [
+        for (clip, thumbnail) in [
             ("missing", b"missing thumb".as_slice()),
             ("expired", b"expired thumb".as_slice()),
         ] {
             let hash: String = sqlx::query_scalar("SELECT content_hash FROM clips WHERE uuid = ?")
-                .bind(uuid)
+                .bind(clip)
                 .fetch_one(&database.pool)
                 .await
                 .unwrap();
             let mut material = b"image\0".to_vec();
             material.extend_from_slice(thumbnail);
-            assert_eq!(hash, database.crypto.keyed_hash(&material), "{uuid}");
+            assert_eq!(hash, database.crypto.keyed_hash(&material), "{clip}");
         }
     }
 

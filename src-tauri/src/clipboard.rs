@@ -3313,9 +3313,8 @@ async fn process_clipboard_clear(
     if in_folder != 0 {
         // Filing a clip is the user keeping it, the same as a pin.
         log::info!(
-            "CLIPBOARD: Clear sequence {} — keeping capture {} filed in a folder",
-            sequence,
-            recent.uuid
+            "CLIPBOARD: Clear sequence {} — keeping a capture filed in a folder",
+            sequence
         );
         return;
     }
@@ -5803,14 +5802,14 @@ mod tests {
             assert_eq!(looked_up("pinned").await, (1, 0, 0));
             assert_eq!(looked_up("filed").await, (0, 0, 1));
 
-            for (uuid, expected) in [("pinned", 0), ("filed", 0), ("loose", 1)] {
+            for (clip, expected) in [("pinned", 0), ("filed", 0), ("loose", 1)] {
                 let deleted = sqlx::query(FORGET_DELETE_SQL)
-                    .bind(uuid)
+                    .bind(clip)
                     .execute(&database.pool)
                     .await
                     .expect("delete should run")
                     .rows_affected();
-                assert_eq!(deleted, expected, "{uuid}");
+                assert_eq!(deleted, expected, "{clip}");
             }
             let left: Vec<String> = sqlx::query_scalar("SELECT uuid FROM clips ORDER BY uuid")
                 .fetch_all(&database.pool)
