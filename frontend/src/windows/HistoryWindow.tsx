@@ -14,7 +14,7 @@ import { useSystemAccent } from '../hooks/useSystemAccent';
 import { useRevealedClips } from '../hooks/useRevealedClips';
 import { collectBulkCopyText, type BulkCopyTextResult } from '../utils/bulkCopy';
 import { shortcutsSuspended } from '../utils/flyoutSearch';
-import { applyHistoryListKey } from '../utils/historyKeys';
+import { applyHistoryListKey, searchRowsAreStale } from '../utils/historyKeys';
 import { customRange, DATE_PRESET_LABELS, DatePreset, presetRange } from '../utils/dateRange';
 import { folderSelectionAfterReload } from '../utils/folderSelection';
 import { classifyKeyboardTarget } from '../utils/keyboardTarget';
@@ -798,7 +798,7 @@ export function HistoryWindow() {
           select: setSelectedClipId,
           copy: handleCopy,
           remove: handleDelete,
-          rowsAreStale: visibleQueryRef.current !== searchQuery.trim(),
+          rowsAreStale: searchRowsAreStale(visibleQueryRef.current, searchQuery),
         }
       );
       if (used) event.preventDefault();

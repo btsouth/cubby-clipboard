@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { applyHistoryListKey, historyListKeyAction } from './historyKeys';
+import { applyHistoryListKey, historyListKeyAction, searchRowsAreStale } from './historyKeys';
 import { classifyKeyboardTarget } from './keyboardTarget';
 
 const SEARCH = '[data-el="history-search-input"]';
@@ -181,5 +181,14 @@ describe('applyHistoryListKey', () => {
       expect(result.remove).not.toHaveBeenCalled();
       expect(result.select).not.toHaveBeenCalled();
     }
+  });
+});
+
+describe('searchRowsAreStale', () => {
+  it('compares the rows query with the trimmed search box', () => {
+    expect(searchRowsAreStale('nginx', 'nginx')).toBe(false);
+    expect(searchRowsAreStale('nginx', '  nginx ')).toBe(false);
+    expect(searchRowsAreStale('nginx', 'nginx error')).toBe(true);
+    expect(searchRowsAreStale('', 'n')).toBe(true);
   });
 });

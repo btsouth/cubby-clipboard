@@ -47,6 +47,14 @@ export function historyListKeyAction(
   return null;
 }
 
+/**
+ * Whether the visible rows came from an older search than the one typed.
+ * The box is compared trimmed, the same form the search is sent in.
+ */
+export function searchRowsAreStale(visibleQuery: string, typedQuery: string): boolean {
+  return visibleQuery !== typedQuery.trim();
+}
+
 export interface HistoryListKeyContext {
   clips: readonly { id: string }[];
   selectedId: string | null;
