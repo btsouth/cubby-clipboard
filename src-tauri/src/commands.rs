@@ -117,10 +117,14 @@ fn ocr_text_layout(ocr_words_json: &str) -> Option<crate::models::OcrTextLayout>
 /// text matches the query, expressed as fractions of the image plus its aspect
 /// ratio (SOU-242 phase 2). Returns None when nothing usable matches.
 fn build_ocr_highlights(ocr_words_json: &str, query: &str) -> Option<OcrHighlights> {
-    let tokens: Vec<String> = query
-        .split_whitespace()
+    // The same terms the search matched on, so a quoted phrase highlights its
+    // words instead of tokens that still carry the quotes. OCR boxes are single
+    // words, so a phrase is split into them.
+    let tokens: Vec<String> = crate::search_index::search_terms(query)
+        .iter()
+        .flat_map(|term| term.split_whitespace())
         .filter(|token| token.chars().count() >= 2)
-        .map(|token| token.to_lowercase())
+        .map(str::to_lowercase)
         .collect();
     if tokens.is_empty() {
         return None;
@@ -7583,6 +7587,9 @@ mod tests {
         // Every word matching any query token is highlighted.
         let multi = build_ocr_highlights(&json, "error denied").expect("should match two words");
         assert_eq!(multi.boxes.len(), 2);
+        // A quoted phrase highlights its words, not `"error` and `denied"`.
+        let phrase = build_ocr_highlights(&json, "\"error denied\"").expect("phrase words match");
+        assert_eq!(phrase.boxes.len(), 2);
 
         // No matching word, and too-short tokens, both yield nothing.
         assert!(build_ocr_highlights(&json, "zzz").is_none());
