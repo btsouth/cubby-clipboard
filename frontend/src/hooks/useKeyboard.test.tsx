@@ -89,6 +89,48 @@ describe('useKeyboard', () => {
     expect(handlers.onNavigateDown).not.toHaveBeenCalled();
   });
 
+  // A mouse click (or Tab) can leave focus on a filter tab or a card button.
+  // Escape and the arrows mean nothing to a button, so the flyout must still
+  // close and navigate from there. They used to be dead until the next click.
+  it('still closes and navigates when focus is on a plain button', () => {
+    const handlers = callbacks();
+    renderHook(() => useKeyboard(handlers));
+    const button = document.createElement('button');
+    document.body.append(button);
+
+    fireEvent.keyDown(button, { key: 'Escape' });
+    fireEvent.keyDown(button, { key: 'ArrowDown' });
+    fireEvent.keyDown(button, { key: 'ArrowUp' });
+
+    expect(handlers.onClose).toHaveBeenCalledOnce();
+    expect(handlers.onNavigateDown).toHaveBeenCalledOnce();
+    expect(handlers.onNavigateUp).toHaveBeenCalledOnce();
+    // Enter still belongs to the button: it must press it, not paste a clip.
+    fireEvent.keyDown(button, { key: 'Enter' });
+    fireEvent.keyDown(button, { key: 'Enter', shiftKey: true });
+    fireEvent.keyDown(button, { key: 'Enter', ctrlKey: true });
+    expect(handlers.onPaste).not.toHaveBeenCalled();
+    expect(handlers.onPastePlainText).not.toHaveBeenCalled();
+    expect(handlers.onCopy).not.toHaveBeenCalled();
+    button.remove();
+  });
+
+  it('leaves Escape and the arrows to a select, which uses them itself', () => {
+    const handlers = callbacks();
+    renderHook(() => useKeyboard(handlers));
+    const select = document.createElement('select');
+    document.body.append(select);
+
+    fireEvent.keyDown(select, { key: 'Escape' });
+    fireEvent.keyDown(select, { key: 'ArrowDown' });
+    fireEvent.keyDown(select, { key: 'ArrowUp' });
+
+    expect(handlers.onClose).not.toHaveBeenCalled();
+    expect(handlers.onNavigateDown).not.toHaveBeenCalled();
+    expect(handlers.onNavigateUp).not.toHaveBeenCalled();
+    select.remove();
+  });
+
   it('ignores composition and non-arrow repeats', () => {
     const handlers = callbacks();
     renderHook(() => useKeyboard(handlers));

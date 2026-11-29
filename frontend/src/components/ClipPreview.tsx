@@ -29,6 +29,7 @@ import {
 } from '../utils/clipDisplay';
 import {
   ClipDetails,
+  fullImageUnavailableNotice,
   fullTextForEdit,
   isEditReady,
   previewBodyText,
@@ -290,7 +291,10 @@ export function ClipPreview({
           {expired && (
             <p className="flex shrink-0 items-center gap-1.5 pt-1 text-[11px] text-muted-foreground">
               <Clock size={11} className="shrink-0" />
-              The full image expired by retention. Its recognized text was kept.
+              {fullImageUnavailableNotice({
+                image_expired: expired,
+                image_missing: details?.image_missing,
+              })}
             </p>
           )}
           {scanDraft !== null ? (
@@ -518,7 +522,13 @@ export function ClipPreview({
           className={actionClass}
           onClick={() => onCopy(clip.id)}
           disabled={isImage && expired}
-          title={isImage && expired ? 'The full image expired by retention' : undefined}
+          title={
+            isImage && expired
+              ? details?.image_missing
+                ? 'The original image file is missing'
+                : 'The full image expired by retention'
+              : undefined
+          }
         >
           <Copy size={13} />
           Copy

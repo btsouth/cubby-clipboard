@@ -289,6 +289,7 @@ mod tests {
             crypto: std::sync::Arc::new(crate::crypto::CryptoManager::ephemeral()),
             image_dir: std::env::temp_dir().join(format!("cubby-grant-{}", uuid::Uuid::new_v4())),
             search_index: std::sync::Arc::new(crate::search_index::SearchIndex::default()),
+            db_path: None,
         };
         database.migrate().await.expect("migration should succeed");
         database

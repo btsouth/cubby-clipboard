@@ -130,3 +130,62 @@ describe('ClipList History focus model', () => {
     expect(onToggleSelect).toHaveBeenCalledWith('first', 0, expect.anything());
   });
 });
+
+describe('ClipList card actions', () => {
+  // The History window passes no menu handler. Its rows used to show a "More
+  // actions" button anyway, and clicking it did nothing.
+  it('offers "More actions" only where there is a menu to open', () => {
+    const { unmount } = render(<ClipList {...listProps()} />);
+    expect(screen.queryByRole('button', { name: 'More clip actions' })).toBeNull();
+    // The other row actions are still there.
+    expect(screen.getAllByRole('button', { name: 'Copy clip' })).toHaveLength(2);
+    unmount();
+
+    const onCardContextMenu = vi.fn();
+    const props = listProps({ onCardContextMenu });
+    render(<ClipList {...props} />);
+    const more = screen.getAllByRole('button', { name: 'More clip actions' });
+    expect(more).toHaveLength(2);
+
+    fireEvent.click(more[1]);
+    expect(onCardContextMenu).toHaveBeenCalledOnce();
+    expect(onCardContextMenu).toHaveBeenCalledWith(expect.anything(), 'second');
+    // Opening the menu is not a click on the row underneath.
+    expect(props.onSelectClip).not.toHaveBeenCalled();
+    expect(props.onPaste).not.toHaveBeenCalled();
+  });
+
+  it('still suppresses the native menu on right-click when there is no handler', () => {
+    render(<ClipList {...listProps()} />);
+    const event = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+    screen.getAllByRole('option')[0].dispatchEvent(event);
+    expect(event.defaultPrevented).toBe(true);
+  });
+});
+
+describe('ClipList search results', () => {
+  // A text hit deep in a long clip used to render as its unrelated first
+  // lines, with nothing to say why it matched.
+  it('shows where a text clip matched when the backend sends a snippet', () => {
+    const hit: ClipboardItem = {
+      ...clips[0],
+      id: 'log',
+      content: 'service started normally',
+      preview: 'service started normally',
+      text_match: { before: '…error in the ', matched: 'nginx', after: ' config on line 12' },
+    };
+    render(<ClipList {...listProps({ clips: [hit, clips[1]], selectedClipId: 'log' })} />);
+
+    const options = screen.getAllByRole('option');
+    const snippet = options[0].querySelector('[data-el="text-match"]');
+    expect(snippet).not.toBeNull();
+    expect(snippet).toHaveTextContent('…error in the nginx config on line 12');
+    expect(snippet?.querySelector('mark')).toHaveTextContent(/^nginx$/);
+    // The clip's own first line is still there to say which clip this is.
+    expect(options[0]).toHaveTextContent('service started normally');
+
+    // A row without a snippet renders exactly as before.
+    expect(options[1].querySelector('[data-el="text-match"]')).toBeNull();
+    expect(options[1]).toHaveTextContent('Second clip');
+  });
+});

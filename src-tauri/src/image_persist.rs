@@ -102,6 +102,29 @@ pub fn persist_full_image_file(
     stage_full_image_file(crypto, image_dir, clip_uuid, png_bytes)?.commit()
 }
 
+/// Read and decrypt the original recorded in `clip_images.file_path`.
+///
+/// The file is looked for where the managed image directory is now, then at
+/// the path exactly as recorded. The second read keeps a database whose
+/// originals really do live at their recorded absolute path working the way
+/// it always has.
+pub(crate) fn read_stored_original(
+    crypto: &CryptoManager,
+    image_dir: &Path,
+    file_path: &str,
+) -> Result<Vec<u8>, String> {
+    let read = |path: &Path| -> Result<Vec<u8>, String> {
+        let encrypted = std::fs::read(path).map_err(|error| error.to_string())?;
+        crypto.decrypt(&encrypted)
+    };
+    if let Some(resolved) = crate::managed_image::resolve_clip_image_path(image_dir, file_path) {
+        if let Ok(bytes) = read(&resolved) {
+            return Ok(bytes);
+        }
+    }
+    read(Path::new(file_path))
+}
+
 #[cfg(target_os = "windows")]
 fn replace_image_file_atomically(source: &Path, destination: &Path) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;

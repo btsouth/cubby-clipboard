@@ -1127,13 +1127,9 @@ async fn import_backup_limited(
         let full_image_expired =
             i64::from(clip.clip_type == "image" && restored_original.is_none());
         // Visible history date stays the source created_at. last_accessed is
-        // the dest keep-for clock for live originals, so a 60-day-old
-        // screenshot is not age-swept on the next capture after a PC migration.
-        let last_accessed = if restored_original.is_some() {
-            chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string()
-        } else {
-            clip.created_at.clone()
-        };
+        // the dest keep-for clock, so restored history (text as well as
+        // images) is not age-swept on the next capture after a PC migration.
+        let last_accessed = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
         let insert = sqlx::query(
             r#"
             INSERT INTO clips (
@@ -1376,6 +1372,7 @@ mod tests {
             crypto: std::sync::Arc::new(crypto),
             image_dir: std::env::temp_dir().join(format!("cubby-backup-{}", Uuid::new_v4())),
             search_index: std::sync::Arc::new(crate::search_index::SearchIndex::default()),
+            db_path: None,
         };
         database.migrate().await.expect("migration should succeed");
         database
@@ -2470,6 +2467,50 @@ mod tests {
             restored.as_deref(),
             Some(original.as_slice()),
             "the .cubby original must still exist after dest 30-day retention"
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        let _ = std::fs::remove_dir_all(&target.image_dir);
+        let _ = std::fs::remove_dir_all(&source.image_dir);
+    }
+
+    /// The same holds for text. A history restored from a machine that kept it
+    /// longer used to lose every text clip older than the destination's
+    /// keep-for window on the first capture after the import.
+    #[tokio::test]
+    async fn restored_old_text_survives_dest_keep_for_window() {
+        let source = test_database().await;
+        insert_clip(&source, "a note from years ago", false, None).await;
+        sqlx::query(
+            "UPDATE clips SET created_at = '2020-01-01 00:00:00', last_accessed = '2020-01-01 00:00:00'",
+        )
+        .execute(&source.pool)
+        .await
+        .unwrap();
+
+        let path = temp_path("keep-for-text-restore");
+        export_backup(&source, path.to_str().unwrap(), "correct horse")
+            .await
+            .unwrap();
+
+        let target = test_database().await;
+        let result = import_backup(&target, path.to_str().unwrap(), "correct horse", false)
+            .await
+            .unwrap();
+        assert_eq!(result.imported, 1);
+
+        let (deleted, _) = crate::commands::enforce_retention_in_pool(&target.pool, 0, 30)
+            .await
+            .expect("retention should run");
+        assert_eq!(deleted, 0, "a just-imported clip must not be age-swept");
+
+        let created_at: Vec<String> = sqlx::query_scalar("SELECT created_at FROM clips")
+            .fetch_all(&target.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            created_at,
+            vec!["2020-01-01 00:00:00".to_string()],
+            "the clip survives and keeps its source capture date"
         );
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
         let _ = std::fs::remove_dir_all(&target.image_dir);

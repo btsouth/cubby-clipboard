@@ -68,7 +68,12 @@ export function FoldersTab() {
 
   return (
     <div className="space-y-7">
-      <PaneHeader title={'Folders'} subtitle={'Group pinned clips into folders you can jump to.'} />
+      <PaneHeader
+        title={'Folders'}
+        subtitle={
+          'Group clips into folders you can jump to. Clips are kept while they are in a folder. Deleting a folder takes its clips out of it.'
+        }
+      />
       <section>
         <SectionLabel>{'Manage Folders'}</SectionLabel>
         <SettingCard>

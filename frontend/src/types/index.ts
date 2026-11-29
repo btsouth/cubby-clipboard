@@ -11,6 +11,9 @@ export interface ClipboardItem {
   metadata: string | null;
   has_ocr_text?: boolean;
   ocr_match: OcrMatch | null;
+  // Where a text search result matched, when that is not in the short preview
+  // the row already shows. Absent outside search and for hidden rows.
+  text_match?: OcrMatch | null;
   // Matched OCR word boxes to highlight on an image search result (SOU-242
   // phase 2). Present only for image results whose OCR text matched the query.
   ocr_highlights?: OcrHighlights | null;

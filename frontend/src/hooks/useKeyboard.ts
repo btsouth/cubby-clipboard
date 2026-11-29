@@ -27,16 +27,23 @@ export function useKeyboard(options: KeyboardOptions) {
 
       const current = optionsRef.current;
       if (current.disabled) return;
-      const { isInteractive, isSearch } = classifyKeyboardTarget(
+      const { isInteractive, isSearch, usesArrowKeys, usesEscape } = classifyKeyboardTarget(
         e.target,
         '[data-el="search-input"]'
       );
       const canNavigateHistory = !isInteractive || isSearch;
+      // Enter and Delete stay with a focused control: Enter presses a button,
+      // and neither should act on a clip from inside one. Escape and the arrow
+      // keys mean nothing to a plain button, so they keep working from there.
+      // Otherwise tabbing to (or being left on) a button made the flyout
+      // impossible to close or navigate from the keyboard.
+      const canClose = canNavigateHistory || !usesEscape;
+      const canMoveSelection = canNavigateHistory || !usesArrowKeys;
       const isRepeatableAction = e.key === 'ArrowUp' || e.key === 'ArrowDown';
 
       if (e.repeat && !isRepeatableAction) return;
 
-      if (e.key === 'Escape' && canNavigateHistory && current.onClose) {
+      if (e.key === 'Escape' && canClose && current.onClose) {
         e.preventDefault();
         current.onClose();
         return;
@@ -63,13 +70,13 @@ export function useKeyboard(options: KeyboardOptions) {
         return;
       }
 
-      if (canNavigateHistory && e.key === 'ArrowUp' && current.onNavigateUp) {
+      if (canMoveSelection && e.key === 'ArrowUp' && current.onNavigateUp) {
         e.preventDefault();
         current.onNavigateUp();
         return;
       }
 
-      if (canNavigateHistory && e.key === 'ArrowDown' && current.onNavigateDown) {
+      if (canMoveSelection && e.key === 'ArrowDown' && current.onNavigateDown) {
         e.preventDefault();
         current.onNavigateDown();
         return;

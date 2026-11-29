@@ -14,6 +14,7 @@ import { useSystemAccent } from '../hooks/useSystemAccent';
 import { useRevealedClips } from '../hooks/useRevealedClips';
 import { collectBulkCopyText, type BulkCopyTextResult } from '../utils/bulkCopy';
 import { shortcutsSuspended } from '../utils/flyoutSearch';
+import { applyHistoryListKey, searchRowsAreStale } from '../utils/historyKeys';
 import { customRange, DATE_PRESET_LABELS, DatePreset, presetRange } from '../utils/dateRange';
 import { folderSelectionAfterReload } from '../utils/folderSelection';
 import { classifyKeyboardTarget } from '../utils/keyboardTarget';
@@ -112,6 +113,9 @@ export function HistoryWindow() {
   // refresh (clipboard change, window focus, post-edit reload) leaves a
   // correct page.
   const visibleFilterKeyRef = useRef<string | null>(null);
+  // The search the visible rows were loaded for. Enter from the search box
+  // waits until the rows match what is typed there.
+  const visibleQueryRef = useRef('');
   // A bulk Copy holds every selected body in memory while it runs; a second
   // click must not start a second fan-out over the same ids.
   const bulkCopyRunning = useRef(false);
@@ -195,6 +199,7 @@ export function HistoryWindow() {
         setClips((previous) => (append ? [...previous, ...data] : data));
         pageCursorRef.current = nextPageCursor(data, append ? pageCursorRef.current : null);
         visibleFilterKeyRef.current = filterKey;
+        visibleQueryRef.current = query;
         setHasMore(data.length === PAGE_SIZE);
         setLoadError(false);
         return 'applied';
@@ -215,6 +220,7 @@ export function HistoryWindow() {
           // The empty list now stands for this query, so retrying it is a
           // same-filter refresh rather than another filter change.
           visibleFilterKeyRef.current = filterKey;
+          visibleQueryRef.current = query;
         }
         if (!append) {
           setLoadError(true);
@@ -753,7 +759,7 @@ export function HistoryWindow() {
       // buttons. App.tsx stands down the same way with useKeyboard's disabled
       // flag.
       if (shortcutsSuspended(event, bulkDeleteOpen)) return;
-      const { isEditing, isInteractive, isSearch } = classifyKeyboardTarget(
+      const { isEditing, isInteractive, isSearch, usesArrowKeys } = classifyKeyboardTarget(
         event.target,
         '[data-el="history-search-input"]'
       );
@@ -777,19 +783,25 @@ export function HistoryWindow() {
         document.querySelector<HTMLInputElement>('[data-el="history-search-input"]')?.focus();
         return;
       }
-      // The listbox is intentionally interactive, but its active descendant
-      // still uses History's Enter and Delete actions. Nested controls remain
-      // excluded because only the listbox element itself qualifies here.
-      if (isInteractive && !isClipListFocusOwner) return;
-      if (event.key === 'Enter' && selectedClipId) {
-        event.preventDefault();
-        handleCopy(selectedClipId, event.shiftKey);
-        return;
-      }
-      if (event.key === 'Delete' && selectedClipId) {
-        event.preventDefault();
-        handleDelete(selectedClipId);
-      }
+      // Which keys reach the list from where, and what they do there, is
+      // decided in one place (historyKeys). The listbox is intentionally
+      // interactive, but its active descendant still uses History's Enter and
+      // Delete actions; nested controls stay excluded because only the listbox
+      // element itself counts as the focus owner.
+      const used = applyHistoryListKey(
+        event,
+        { isInteractive, isSearch, usesArrowKeys },
+        isClipListFocusOwner,
+        {
+          clips: clipsRef.current,
+          selectedId: selectedClipId,
+          select: setSelectedClipId,
+          copy: handleCopy,
+          remove: handleDelete,
+          rowsAreStale: searchRowsAreStale(visibleQueryRef.current, searchQuery),
+        }
+      );
+      if (used) event.preventDefault();
     };
 
     document.addEventListener('keydown', onKeyDown);
@@ -858,6 +870,9 @@ export function HistoryWindow() {
           <Search size={15} className="shrink-0 text-muted-foreground" />
           <input
             data-el="history-search-input"
+            // The window opens ready to search and to move through the list:
+            // Up, Down and Enter act on the selection from here.
+            autoFocus
             value={searchQuery}
             onChange={(event) => setSearchQuery(event.target.value)}
             placeholder="Search clipboard history"

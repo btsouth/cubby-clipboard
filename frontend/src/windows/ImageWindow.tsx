@@ -126,7 +126,9 @@ export function ImageWindow() {
           {details?.image_expired && (
             <span className="flex items-center gap-1 text-[11px] text-muted-foreground">
               <Clock size={11} />
-              Full image expired; showing the kept thumbnail
+              {details.image_missing
+                ? 'Original file missing; showing the thumbnail'
+                : 'Full image expired; showing the kept thumbnail'}
             </span>
           )}
         </div>

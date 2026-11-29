@@ -3,6 +3,7 @@ import { ClipboardItem } from '../types';
 import { ClipCard } from './ClipCard';
 import { AlertCircle, RefreshCw } from 'lucide-react';
 import { clipListErrorSurface } from '../utils/clipLoadFailure';
+import { steppedSelection } from '../utils/listNavigation';
 
 interface ClipListProps {
   clips: ClipboardItem[];
@@ -91,16 +92,8 @@ export function ClipList({
     if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
 
     event.preventDefault();
-    const selectedIndex = clips.findIndex((clip) => clip.id === selectedClipId);
-    const nextIndex =
-      selectedIndex < 0
-        ? 0
-        : Math.min(
-            Math.max(selectedIndex + (event.key === 'ArrowDown' ? 1 : -1), 0),
-            clips.length - 1
-          );
-    const nextClip = clips[nextIndex];
-    if (nextClip) onSelectClip(nextClip.id);
+    const nextId = steppedSelection(clips, selectedClipId, event.key);
+    if (nextId) onSelectClip(nextId);
   };
 
   if (isLoading && clips.length === 0) {
@@ -195,7 +188,11 @@ export function ClipList({
             onPaste={() => onPaste(clip.id)}
             onCopy={() => onCopy(clip.id)}
             onTogglePin={() => onTogglePin(clip.id)}
-            onContextMenu={(event) => onCardContextMenu?.(event, clip.id)}
+            // Left undefined when there is no menu to open, so the card does
+            // not offer a "More actions" button that does nothing.
+            onContextMenu={
+              onCardContextMenu ? (event) => onCardContextMenu(event, clip.id) : undefined
+            }
             revealed={revealedClips?.get(clip.id)}
             onToggleReveal={onToggleReveal ? () => onToggleReveal(clip.id) : undefined}
             selectable={selectable}

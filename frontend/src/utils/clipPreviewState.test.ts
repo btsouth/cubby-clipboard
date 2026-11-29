@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   ClipDetails,
+  fullImageUnavailableNotice,
   fullTextForEdit,
   isEditReady,
   previewBodyText,
@@ -146,5 +147,28 @@ describe('withSavedOcrText', () => {
 
   it('leaves a missing layout missing rather than inventing boxes', () => {
     expect(withSavedOcrText(details, 'fixed scan')?.ocr_layout).toBeNull();
+  });
+});
+
+describe('fullImageUnavailableNotice', () => {
+  it('says nothing while the full image is available', () => {
+    expect(fullImageUnavailableNotice({ image_expired: false })).toBeNull();
+    expect(fullImageUnavailableNotice({ image_expired: false, image_missing: false })).toBeNull();
+    expect(fullImageUnavailableNotice(null)).toBeNull();
+    expect(fullImageUnavailableNotice(undefined)).toBeNull();
+  });
+
+  it('explains an image retention expired', () => {
+    expect(fullImageUnavailableNotice({ image_expired: true })).toBe(
+      'The full image expired by retention. Its recognized text was kept.'
+    );
+  });
+
+  // A missing file arrives with image_expired set too, so the pane disables
+  // full-image actions. It must not be described as retention's doing.
+  it('names a missing original as missing, not as expired', () => {
+    expect(fullImageUnavailableNotice({ image_expired: true, image_missing: true })).toBe(
+      'The original image file is missing. Only its thumbnail remains.'
+    );
   });
 });

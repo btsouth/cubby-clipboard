@@ -334,15 +334,44 @@ export const ClipCard = memo(function ClipCard({
           </div>
         ) : (
           <>
-            <p
-              className={clsx(
-                'whitespace-pre-wrap break-words text-[13px] text-foreground/95',
-                isCompact ? 'line-clamp-2 leading-[17px]' : 'line-clamp-3 leading-[18px]',
-                kind === 'Code' && 'font-mono text-[12px] leading-[17px] text-foreground/90'
-              )}
-            >
-              {preview.slice(0, PREVIEW_CHAR_LIMIT)}
-            </p>
+            {clip.text_match ? (
+              // A search hit beyond the lines a row can show. One line says
+              // which clip this is, the snippet says why it matched.
+              <>
+                <p
+                  className={clsx(
+                    'truncate text-[13px] leading-[17px] text-foreground/95',
+                    kind === 'Code' && 'font-mono text-[12px] text-foreground/90'
+                  )}
+                >
+                  {preview.slice(0, PREVIEW_CHAR_LIMIT)}
+                </p>
+                <p
+                  data-el="text-match"
+                  className={clsx(
+                    'mt-0.5 break-words text-[11px] leading-[15px] text-foreground/65',
+                    isCompact ? 'line-clamp-1' : 'line-clamp-2'
+                  )}
+                  title={`${clip.text_match.before}${clip.text_match.matched}${clip.text_match.after}`}
+                >
+                  {clip.text_match.before}
+                  <mark className="rounded-[3px] bg-primary/25 px-0.5 font-medium text-foreground">
+                    {clip.text_match.matched}
+                  </mark>
+                  {clip.text_match.after}
+                </p>
+              </>
+            ) : (
+              <p
+                className={clsx(
+                  'whitespace-pre-wrap break-words text-[13px] text-foreground/95',
+                  isCompact ? 'line-clamp-2 leading-[17px]' : 'line-clamp-3 leading-[18px]',
+                  kind === 'Code' && 'font-mono text-[12px] leading-[17px] text-foreground/90'
+                )}
+              >
+                {preview.slice(0, PREVIEW_CHAR_LIMIT)}
+              </p>
+            )}
             {shouldRenderClipRowNote(clip.notes, {
               hidden: isHidden,
               clipType: clip.clip_type,
@@ -418,18 +447,20 @@ export const ClipCard = memo(function ClipCard({
         >
           <Copy size={13} />
         </button>
-        <button
-          type="button"
-          onClick={(event) => {
-            event.stopPropagation();
-            onContextMenu?.(event);
-          }}
-          className="rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-white/10 hover:text-foreground"
-          title="More actions"
-          aria-label="More clip actions"
-        >
-          <MoreHorizontal size={14} />
-        </button>
+        {onContextMenu && (
+          <button
+            type="button"
+            onClick={(event) => {
+              event.stopPropagation();
+              onContextMenu(event);
+            }}
+            className="rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-white/10 hover:text-foreground"
+            title="More actions"
+            aria-label="More clip actions"
+          >
+            <MoreHorizontal size={14} />
+          </button>
+        )}
       </div>
     </article>
   );

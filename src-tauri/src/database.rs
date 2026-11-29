@@ -21,12 +21,39 @@ const ROLLING_BACKUP_CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 static ROLLING_BACKUP_SCHEDULER_STARTED: AtomicBool = AtomicBool::new(false);
 
+/// How long the scheduler waits after a purge before it writes the next
+/// backup, so a burst of deletes (a bulk delete runs one clip at a time) is
+/// followed by one snapshot rather than one per clip.
+const ROLLING_BACKUP_PURGE_DEBOUNCE: Duration = Duration::from_secs(30);
+
+/// How long the backup snapshot waits for a lock on the live history file
+/// before it gives up. The scheduler retries on its next tick.
+const ROLLING_BACKUP_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Held for the whole of a backup refresh and for a purge, so a purge always
+/// runs after any snapshot that could still contain the history it is removing.
+static ROLLING_BACKUP_IO: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Wakes the scheduler early after a purge so the session is not left without
+/// a recovery copy until the next hourly check.
+static ROLLING_BACKUP_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// History files whose backup has to be replaced whatever the near-empty guard
+/// says, because the user deleted history that the existing copy still holds
+/// and that copy could not be removed. Keyed by path so one database's purge
+/// never changes how another is refreshed.
+static ROLLING_BACKUP_MUST_REPLACE: parking_lot::Mutex<Vec<PathBuf>> =
+    parking_lot::const_mutex(Vec::new());
+
 #[derive(Clone)]
 pub struct Database {
     pub pool: SqlitePool,
     pub crypto: Arc<CryptoManager>,
     pub image_dir: PathBuf,
     pub search_index: Arc<SearchIndex>,
+    /// The on-disk history file, when there is one. `None` for the in-memory
+    /// databases tests build, which have no rolling backup to maintain.
+    pub db_path: Option<PathBuf>,
 }
 
 impl Database {
@@ -49,10 +76,16 @@ impl Database {
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .join("images");
+        // WAL is set explicitly: sqlx leaves the journal mode alone unless
+        // asked, so a new history file used to run in rollback-journal mode
+        // while the backup, quarantine and reclaim paths were all written for
+        // WAL. In WAL the rolling backup's read snapshot never blocks a
+        // capture from committing.
         let options = sqlx::sqlite::SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(true)
-            .foreign_keys(true);
+            .foreign_keys(true)
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal);
 
         let pool = SqlitePool::connect_with(options)
             .await
@@ -91,9 +124,20 @@ impl Database {
                 crypto,
                 image_dir,
                 search_index: Arc::new(crate::search_index::SearchIndex::default()),
+                db_path: Some(path.to_path_buf()),
             },
             notices,
         ))
+    }
+
+    /// Remove the rolling backup after the user deleted history, so the deleted
+    /// clips do not live on in `cubby.db.bak` and cannot come back through
+    /// corruption recovery. Call it after the delete has committed. The
+    /// scheduler writes a fresh copy of what is left shortly afterwards.
+    pub(crate) async fn purge_rolling_backup(&self) {
+        if let Some(db_path) = self.db_path.as_deref() {
+            purge_rolling_backup_at(db_path, remove_backup_file).await;
+        }
     }
 
     /// Staging writes `{uuid}.cubby.tmp` and only `StagedImageFile::drop` removes
@@ -873,14 +917,15 @@ fn sqlite_primary_result_code(code: Option<&str>) -> Option<i64> {
 }
 
 type BackupInstaller = fn(&Path, &Path) -> Result<(), std::io::Error>;
+type BackupRemover = fn(&Path) -> Result<(), std::io::Error>;
 
 /// What a refresh attempt actually did. A refusal is a completed pass, not an
 /// installed copy: `cubby.db.bak` keeps both its bytes and its mtime, so the
 /// caller must not read the on-disk gate as "this pass moved the copy
-/// forward" and must not re-enter the checkpoint on the next tick.
+/// forward" and must not re-enter the snapshot on the next tick.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BackupRefreshOutcome {
-    /// A new copy was checkpointed, written, and installed.
+    /// A new copy was snapshotted, written, and installed.
     Installed,
     /// The live history is far smaller than the backup; the copy was refused.
     RefusedNearEmptyDatabase,
@@ -888,7 +933,7 @@ enum BackupRefreshOutcome {
 
 async fn refresh_rolling_backup(db_path: &Path) -> Result<(), String> {
     let backup = rolling_backup_path(db_path);
-    if backup_is_fresh(&backup) {
+    if backup_is_fresh(&backup) && !backup_must_be_replaced(db_path) {
         return Ok(());
     }
     perform_rolling_backup_refresh(db_path).await.map(|_| ())
@@ -902,17 +947,90 @@ async fn perform_rolling_backup_refresh_with(
     db_path: &Path,
     install: BackupInstaller,
 ) -> Result<BackupRefreshOutcome, String> {
-    use sqlx::Connection;
+    let _io = ROLLING_BACKUP_IO.lock().await;
+    refresh_rolling_backup_locked(db_path, install).await
+}
 
+fn backup_must_be_replaced(db_path: &Path) -> bool {
+    ROLLING_BACKUP_MUST_REPLACE
+        .lock()
+        .iter()
+        .any(|path| path == db_path)
+}
+
+fn set_backup_must_be_replaced(db_path: &Path, must_replace: bool) {
+    let mut pending = ROLLING_BACKUP_MUST_REPLACE.lock();
+    pending.retain(|path| path != db_path);
+    if must_replace {
+        pending.push(db_path.to_path_buf());
+    }
+}
+
+fn remove_backup_file(backup: &Path) -> Result<(), std::io::Error> {
+    std::fs::remove_file(backup)
+}
+
+/// Remove `cubby.db.bak` after a user-initiated delete.
+///
+/// The near-empty guard exists so a wiped or freshly recreated history cannot
+/// clobber a rich backup. A deliberate clear is the one case where that is
+/// exactly what the user asked for: without this the guard kept the old copy,
+/// with every cleared clip in it, until the history grew back past a tenth of
+/// its old size, and corruption recovery restored it.
+///
+/// Taking `ROLLING_BACKUP_IO` first means a refresh that is already running,
+/// and may have snapshotted the history before the delete committed, finishes
+/// before the file is removed.
+///
+/// If the file cannot be removed (another process holds it open), the backup is
+/// marked so the next refresh replaces it whatever the guard says, and one is
+/// attempted straight away.
+async fn purge_rolling_backup_at(db_path: &Path, remove: BackupRemover) {
+    let backup = rolling_backup_path(db_path);
+    {
+        let _io = ROLLING_BACKUP_IO.lock().await;
+        match remove(&backup) {
+            Ok(()) => {
+                set_backup_must_be_replaced(db_path, false);
+                log::info!("STORAGE: Removed the history backup after a delete");
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                set_backup_must_be_replaced(db_path, false);
+            }
+            Err(error) => {
+                log::warn!(
+                    "STORAGE: Could not remove the history backup after a delete ({error}); replacing it instead"
+                );
+                set_backup_must_be_replaced(db_path, true);
+                if let Err(error) =
+                    refresh_rolling_backup_locked(db_path, replace_backup_atomically).await
+                {
+                    log::warn!(
+                        "STORAGE: Could not replace the history backup after a delete: {error}"
+                    );
+                }
+            }
+        }
+    }
+    ROLLING_BACKUP_WAKE.notify_one();
+}
+
+/// The refresh itself. The caller holds `ROLLING_BACKUP_IO`.
+async fn refresh_rolling_backup_locked(
+    db_path: &Path,
+    install: BackupInstaller,
+) -> Result<BackupRefreshOutcome, String> {
     let backup = rolling_backup_path(db_path);
 
     // A rich backup must never be clobbered by a drastically smaller database
     // (fresh file after a corruption event, wiped history). Unknown counts
     // (missing tables on a brand-new file) fall through to a normal refresh.
-    // This decision comes before the checkpoint on purpose:
-    // `PRAGMA wal_checkpoint(TRUNCATE)` is the disruptive half of a refresh
-    // and a refused copy has no use for it.
-    if backup.exists() {
+    // This decision comes before the snapshot on purpose: a refused copy has
+    // no reason to read the whole history file.
+    //
+    // A backup the user's own delete could not remove is the exception. It
+    // still holds what they deleted, so it is replaced regardless.
+    if backup.exists() && !backup_must_be_replaced(db_path) {
         if let (Some(current), Some(existing)) = (
             count_clips_in_file(db_path).await,
             count_clips_in_file(&backup).await,
@@ -926,43 +1044,15 @@ async fn perform_rolling_backup_refresh_with(
         }
     }
 
-    // Always checkpoint here so the backup path is safe to invoke alone in tests.
-    let options = sqlx::sqlite::SqliteConnectOptions::new()
-        .filename(db_path)
-        .create_if_missing(false);
-    let mut conn = sqlx::SqliteConnection::connect_with(&options)
-        .await
-        .map_err(|e| format!("backup open failed: {e}"))?;
-    sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
-        .execute(&mut conn)
-        .await
-        .map_err(|e| format!("backup checkpoint failed: {e}"))?;
-    if let Err(error) = conn.close().await {
-        log::warn!("STORAGE: Failed to close backup checkpoint connection: {error}");
-    }
-
     let temporary = db_path.with_file_name(format!(
         "{}.bak.{}.{}.tmp",
         file_stem_lossy(db_path),
         std::process::id(),
         uuid::Uuid::new_v4()
     ));
-    let source = db_path.to_path_buf();
-    let temporary_for_copy = temporary.clone();
-    let taken_at = SystemTime::now();
-    let copied = tokio::task::spawn_blocking(move || {
-        copy_backup_snapshot(&source, &temporary_for_copy, taken_at)
-    })
-    .await;
-    match copied {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => return Err(format!("backup copy failed: {error}")),
-        Err(error) => {
-            // A panicking copy task leaves whatever it had written.
-            let _ = std::fs::remove_file(&temporary);
-            return Err(format!("backup copy task failed: {error}"));
-        }
-    }
+    snapshot_database_into(db_path, &temporary, SystemTime::now())
+        .await
+        .map_err(|error| format!("backup copy failed: {error}"))?;
 
     let temporary_for_rename = temporary.clone();
     let backup_for_rename = backup.clone();
@@ -1001,6 +1091,7 @@ async fn perform_rolling_backup_refresh_with(
         }
     }
 
+    set_backup_must_be_replaced(db_path, false);
     log::info!(
         "STORAGE: Refreshed rolling history backup at {}",
         backup.display()
@@ -1008,21 +1099,57 @@ async fn perform_rolling_backup_refresh_with(
     Ok(BackupRefreshOutcome::Installed)
 }
 
-/// Copy the checkpointed history file to `temporary` and stamp it with when
-/// the copy ran.
+/// Write a consistent copy of the history database to `temporary` and stamp it
+/// with when the copy ran.
 ///
-/// A failed copy cleans up after itself. `std::fs::copy` creates (or
-/// truncates) the destination before it writes, so a failure part-way through
-/// — the disk filling up is the realistic one — leaves a partial
-/// `*.bak.*.tmp` behind. Nothing else would ever remove it, and the refresh
-/// runs hourly, so a persistent I/O failure would pile those up beside the
-/// user's history file.
-fn copy_backup_snapshot(
+/// The copy is taken by SQLite itself with `VACUUM INTO`, inside one read
+/// transaction. A plain file copy of a database that capture, OCR and
+/// retention are writing to can mix pages from before and after a commit, and
+/// `quick_check` does not catch every such copy, so the one recovery point
+/// could be unusable exactly when it was needed. `VACUUM INTO` also leaves out
+/// free pages, so rows deleted from the live file are not carried into the
+/// backup in its slack space.
+///
+/// A failed snapshot cleans up after itself. SQLite creates the destination
+/// before it writes, so a failure part-way through (the disk filling up is the
+/// realistic one) leaves a partial `*.bak.*.tmp` behind. Nothing else would
+/// ever remove it, and the refresh runs hourly, so a persistent I/O failure
+/// would pile those up beside the user's history file.
+async fn snapshot_database_into(
     source: &Path,
     temporary: &Path,
     taken_at: SystemTime,
-) -> Result<(), std::io::Error> {
-    if let Err(error) = std::fs::copy(source, temporary) {
+) -> Result<(), String> {
+    use sqlx::Connection;
+
+    let snapshot = async {
+        // SQLite takes the destination as UTF-8 text.
+        let destination = temporary
+            .to_str()
+            .ok_or_else(|| "the backup path is not valid Unicode".to_string())?;
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(source)
+            .create_if_missing(false)
+            .busy_timeout(ROLLING_BACKUP_BUSY_TIMEOUT);
+        // One connection (not the pool) so the snapshot never holds a pool
+        // slot that capture is waiting for.
+        let mut conn = sqlx::SqliteConnection::connect_with(&options)
+            .await
+            .map_err(|error| format!("open failed: {error}"))?;
+        let result = sqlx::query("VACUUM INTO ?")
+            .bind(destination)
+            .execute(&mut conn)
+            .await
+            .map(|_| ())
+            .map_err(|error| format!("snapshot failed: {error}"));
+        if let Err(error) = conn.close().await {
+            log::warn!("STORAGE: Failed to close backup snapshot connection: {error}");
+        }
+        result
+    }
+    .await;
+
+    if let Err(error) = snapshot {
         let _ = std::fs::remove_file(temporary);
         return Err(error);
     }
@@ -1034,13 +1161,8 @@ fn copy_backup_snapshot(
     Ok(())
 }
 
-/// Record when the copy was taken. On Windows `std::fs::copy` is
-/// `CopyFileEx`, which carries the *source* file's last-write time onto the
-/// destination, and a `TRUNCATE` checkpoint over an already-empty WAL does not
-/// move that time. An idle machine would therefore write a brand-new
-/// `cubby.db.bak` that is born older than the max age, and every later
-/// freshness check would order another checkpoint-plus-copy. The mtime is what
-/// the gate reads, so it has to mean "when the backup ran".
+/// Record when the copy was taken. The mtime is what the freshness gate reads,
+/// so it has to mean "when the backup ran" whatever wrote the file.
 fn stamp_backup_taken_at(path: &Path, taken_at: SystemTime) -> Result<(), std::io::Error> {
     std::fs::File::options()
         .write(true)
@@ -1135,13 +1257,13 @@ fn age_at(now: SystemTime, stamp: SystemTime) -> Duration {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RollingBackupTick {
-    /// A current recovery point already exists; no checkpoint, no copy.
+    /// A current recovery point already exists; no snapshot, no copy.
     Fresh,
-    /// Checkpoint + atomic replace ran.
+    /// Snapshot + atomic replace ran.
     Refreshed,
     /// The live history was too small to overwrite the backup with. The `.bak`
     /// keeps both its bytes and its mtime, so the next tick recounts and
-    /// decides again — cheaply, because the count runs before the checkpoint.
+    /// decides again — cheaply, because the count runs before the snapshot.
     /// That re-check is the point: a history rebuilt past the skip rule must
     /// not wait out the max-age window before it can be backed up.
     Refused,
@@ -1213,10 +1335,13 @@ impl RollingBackupScheduler {
         // max-age window, on a session that never quits.
         //
         // Re-entering a refused pass costs two clip counts and nothing else:
-        // the count check runs before `PRAGMA wal_checkpoint(TRUNCATE)`, so it
-        // never stalls capture.
+        // the count check runs before the snapshot, so it never reads the
+        // whole history file.
         let backup = rolling_backup_path(&self.db_path);
-        if !last_failed && backup_is_fresh_as_of(&backup, now, self.max_age) {
+        if !last_failed
+            && !backup_must_be_replaced(&self.db_path)
+            && backup_is_fresh_as_of(&backup, now, self.max_age)
+        {
             return RollingBackupTick::Fresh;
         }
 
@@ -1264,7 +1389,14 @@ pub(crate) fn start_rolling_backup_scheduler(db_path: PathBuf) {
                     log::warn!("STORAGE: Could not refresh history backup: {error}");
                 }
             }
-            tokio::time::sleep(ROLLING_BACKUP_CHECK_INTERVAL).await;
+            tokio::select! {
+                _ = tokio::time::sleep(ROLLING_BACKUP_CHECK_INTERVAL) => {}
+                _ = ROLLING_BACKUP_WAKE.notified() => {
+                    // A delete just removed the backup. Let the burst finish,
+                    // then write a copy of what is left.
+                    tokio::time::sleep(ROLLING_BACKUP_PURGE_DEBOUNCE).await;
+                }
+            }
         }
     });
 }
@@ -1684,12 +1816,13 @@ async fn add_column_if_missing(pool: &SqlitePool, sql: &str) -> Result<(), sqlx:
 mod tests {
     use super::{
         apply_database_health, backup_is_fresh_as_of, classify_sqlite_health_failure,
-        copy_backup_snapshot, count_clips_in_file, join_distinct_notes,
-        perform_rolling_backup_refresh, perform_rolling_backup_refresh_with, prepare_database_file,
-        quarantine_database_files, replace_backup_atomically, rolling_backup_path,
-        sanitize_storage_diagnostic, should_skip_backup_refresh, sqlite_failure_is_corruption,
-        verify_database_quick_check, BackupRefreshOutcome, ContentHashDedup, Database,
-        DatabaseHealth, RollingBackupScheduler, RollingBackupTick,
+        count_clips_in_file, join_distinct_notes, perform_rolling_backup_refresh,
+        perform_rolling_backup_refresh_with, prepare_database_file, purge_rolling_backup_at,
+        quarantine_database_files, remove_backup_file, replace_backup_atomically,
+        rolling_backup_path, sanitize_storage_diagnostic, should_skip_backup_refresh,
+        snapshot_database_into, sqlite_failure_is_corruption, verify_database_quick_check,
+        BackupRefreshOutcome, ContentHashDedup, Database, DatabaseHealth, RollingBackupScheduler,
+        RollingBackupTick,
     };
     use crate::crypto::CryptoManager;
     use sqlx::sqlite::SqlitePoolOptions;
@@ -1731,6 +1864,7 @@ mod tests {
             crypto: Arc::new(CryptoManager::ephemeral()),
             image_dir: std::env::temp_dir().join(format!("cubby-test-{}", uuid::Uuid::new_v4())),
             search_index: Arc::new(crate::search_index::SearchIndex::default()),
+            db_path: None,
         };
         database.migrate().await.expect("migration should succeed");
         database
@@ -2752,6 +2886,7 @@ mod tests {
             crypto: Arc::new(CryptoManager::ephemeral()),
             image_dir: std::env::temp_dir().join(format!("cubby-test-{}", uuid::Uuid::new_v4())),
             search_index: Arc::new(crate::search_index::SearchIndex::default()),
+            db_path: None,
         };
         database.migrate().await.expect("migration should succeed");
 
@@ -2785,6 +2920,7 @@ mod tests {
             crypto: Arc::new(CryptoManager::ephemeral()),
             image_dir: std::env::temp_dir().join(format!("cubby-test-{}", uuid::Uuid::new_v4())),
             search_index: Arc::new(crate::search_index::SearchIndex::default()),
+            db_path: None,
         };
         database
             .migrate()
@@ -3138,28 +3274,327 @@ mod tests {
         let _ = std::fs::remove_dir_all(directory);
     }
 
-    /// `std::fs::copy` creates the destination before it writes, so a failure
-    /// part-way through (a full disk) leaves a partial `*.bak.*.tmp`. Nothing
-    /// else removes it and the refresh runs hourly, so a persistent I/O
-    /// failure would pile them up beside the history file (SBS-771).
-    #[test]
-    fn a_failed_backup_copy_removes_the_partial_temporary_file() {
+    /// SQLite creates the destination before it writes, so a failure part-way
+    /// through (a full disk) leaves a partial `*.bak.*.tmp`. Nothing else
+    /// removes it and the refresh runs hourly, so a persistent I/O failure
+    /// would pile them up beside the history file (SBS-771).
+    #[tokio::test]
+    async fn a_failed_backup_snapshot_removes_the_partial_temporary_file() {
         let directory = temp_dir();
         let temporary = directory.join("cubby.bak.1234.tmp");
-        // Stand in for what a part-way copy leaves on disk.
+        // Stand in for what a part-way snapshot leaves on disk.
         std::fs::write(&temporary, b"half a database").unwrap();
 
-        let error = copy_backup_snapshot(
+        snapshot_database_into(
             &directory.join("no-such-history.db"),
             &temporary,
             SystemTime::now(),
         )
-        .expect_err("copying a missing source must fail");
-        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        .await
+        .expect_err("snapshotting a missing source must fail");
         assert!(
             !temporary.exists(),
-            "a failed copy must not leave partial backup bytes behind"
+            "a failed snapshot must not leave partial backup bytes behind"
         );
+        assert!(
+            !directory.join("no-such-history.db").exists(),
+            "a failed snapshot must not create the history file it could not find"
+        );
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    /// The backup is taken while capture, OCR and retention write through the
+    /// pool. It has to be one committed state of the history: everything that
+    /// committed before it, nothing from a transaction still open, whichever
+    /// journal mode the file is in.
+    #[tokio::test]
+    async fn a_backup_taken_beside_an_open_write_is_one_committed_state() {
+        for journal_mode in [
+            sqlx::sqlite::SqliteJournalMode::Wal,
+            sqlx::sqlite::SqliteJournalMode::Delete,
+        ] {
+            let directory = temp_dir();
+            let database_path = directory.join("cubby.db");
+            let options = sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(&database_path)
+                .create_if_missing(true)
+                .journal_mode(journal_mode);
+            let pool = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(options)
+                .await
+                .unwrap();
+            sqlx::query(
+                "CREATE TABLE clips (id INTEGER PRIMARY KEY, is_deleted INTEGER NOT NULL DEFAULT 0, body BLOB)",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            for _ in 0..40 {
+                sqlx::query("INSERT INTO clips (body) VALUES (randomblob(4096))")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+
+            // A capture that has written rows but not committed them yet.
+            let mut open_write = pool.begin().await.unwrap();
+            for _ in 0..25 {
+                sqlx::query("INSERT INTO clips (body) VALUES (randomblob(4096))")
+                    .execute(&mut *open_write)
+                    .await
+                    .unwrap();
+            }
+
+            let outcome = perform_rolling_backup_refresh(&database_path).await;
+            assert_eq!(
+                outcome,
+                Ok(BackupRefreshOutcome::Installed),
+                "the snapshot must not need the writer to finish ({journal_mode:?})"
+            );
+            let backup = rolling_backup_path(&database_path);
+            verify_database_quick_check(&backup)
+                .await
+                .expect("the backup must be a sound database");
+            assert_eq!(
+                count_clips_in_file(&backup).await,
+                Some(40),
+                "the backup holds the committed rows and none of the open transaction ({journal_mode:?})"
+            );
+
+            open_write.commit().await.unwrap();
+            pool.close().await;
+            assert_eq!(count_clips_in_file(&database_path).await, Some(65));
+            let _ = std::fs::remove_dir_all(directory);
+        }
+    }
+
+    /// Rows deleted from the live file sit in its free pages until it is
+    /// compacted. A byte copy carried them into the backup; the snapshot must
+    /// not.
+    #[tokio::test]
+    async fn a_backup_does_not_carry_deleted_rows_in_free_pages() {
+        let directory = temp_dir();
+        let database_path = directory.join("cubby.db");
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&database_path)
+            .create_if_missing(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE clips (id INTEGER PRIMARY KEY, is_deleted INTEGER NOT NULL DEFAULT 0, body TEXT)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let secret = "hunter2-deleted-clip-marker";
+        for _ in 0..200 {
+            sqlx::query("INSERT INTO clips (body) VALUES (?)")
+                .bind(secret.repeat(40))
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        sqlx::query("DELETE FROM clips")
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+        let contains = |bytes: &[u8]| {
+            bytes
+                .windows(secret.len())
+                .any(|window| window == secret.as_bytes())
+        };
+        assert!(
+            contains(&std::fs::read(&database_path).unwrap()),
+            "the fixture only means something if the live file still holds the deleted text"
+        );
+
+        perform_rolling_backup_refresh(&database_path)
+            .await
+            .expect("refresh should install a copy");
+
+        let backup = std::fs::read(rolling_backup_path(&database_path)).unwrap();
+        assert!(
+            !contains(&backup),
+            "deleted rows must not ride into the backup in free pages"
+        );
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    /// Clear all history used to leave the whole cleared history in
+    /// `cubby.db.bak`: the near-empty guard refused to replace it, and
+    /// corruption recovery would then restore it. A purge removes the copy, and
+    /// the next tick writes one of what is left.
+    #[tokio::test]
+    async fn a_purge_removes_a_backup_the_near_empty_guard_would_keep() {
+        let directory = temp_dir();
+        let database_path = directory.join("cubby.db");
+        let backup = rolling_backup_path(&database_path);
+        write_clips_file(&backup, 1000).await;
+        write_clips_file(&database_path, 0).await;
+
+        let max_age = Duration::from_secs(60);
+        let scheduler = RollingBackupScheduler::with_max_age(database_path.clone(), max_age);
+        let stale = modified_time(&backup) + max_age + Duration::from_secs(1);
+        assert_eq!(
+            scheduler.tick(stale).await,
+            RollingBackupTick::Refused,
+            "without a purge the guard keeps the 1000-clip backup"
+        );
+
+        purge_rolling_backup_at(&database_path, remove_backup_file).await;
+        assert!(
+            !backup.exists(),
+            "a purge must remove the copy that still holds the cleared history"
+        );
+
+        assert_eq!(
+            scheduler.tick(SystemTime::now()).await,
+            RollingBackupTick::Refreshed,
+            "the tick after a purge writes a new recovery copy"
+        );
+        assert_eq!(count_clips_in_file(&backup).await, Some(0));
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    /// A purge with no backup on disk is not an error and leaves nothing
+    /// pending.
+    #[tokio::test]
+    async fn a_purge_with_no_backup_is_a_no_op() {
+        let directory = temp_dir();
+        let database_path = directory.join("cubby.db");
+        write_clips_file(&database_path, 3).await;
+
+        purge_rolling_backup_at(&database_path, remove_backup_file).await;
+
+        assert!(!rolling_backup_path(&database_path).exists());
+        assert!(!super::backup_must_be_replaced(&database_path));
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    fn fail_backup_remove(_: &std::path::Path) -> Result<(), std::io::Error> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "simulated sharing violation",
+        ))
+    }
+
+    /// Another process can hold `cubby.db.bak` open so it cannot be deleted. The
+    /// copy still holds what the user cleared, so it is replaced in place even
+    /// though the near-empty guard would normally refuse.
+    #[tokio::test]
+    async fn a_backup_that_cannot_be_removed_is_replaced_despite_the_guard() {
+        let directory = temp_dir();
+        let database_path = directory.join("cubby.db");
+        let backup = rolling_backup_path(&database_path);
+        write_clips_file(&backup, 1000).await;
+        write_clips_file(&database_path, 2).await;
+
+        purge_rolling_backup_at(&database_path, fail_backup_remove).await;
+
+        assert_eq!(
+            count_clips_in_file(&backup).await,
+            Some(2),
+            "the cleared history must not survive in the backup"
+        );
+        assert!(
+            !super::backup_must_be_replaced(&database_path),
+            "a successful replacement settles the purge"
+        );
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    /// A purge that gets the backup off disk settles an earlier one that could
+    /// not. Left pending, the next refresh would skip the near-empty guard for
+    /// a history that no longer has anything to hide.
+    #[tokio::test]
+    async fn a_purge_that_succeeds_settles_an_earlier_pending_one() {
+        for backup_on_disk in [true, false] {
+            let directory = temp_dir();
+            let database_path = directory.join("cubby.db");
+            write_clips_file(&database_path, 2).await;
+            if backup_on_disk {
+                write_clips_file(&rolling_backup_path(&database_path), 1000).await;
+            }
+            super::set_backup_must_be_replaced(&database_path, true);
+
+            purge_rolling_backup_at(&database_path, remove_backup_file).await;
+
+            assert!(!rolling_backup_path(&database_path).exists());
+            assert!(
+                !super::backup_must_be_replaced(&database_path),
+                "nothing is left to replace (backup on disk before: {backup_on_disk})"
+            );
+            let _ = std::fs::remove_dir_all(directory);
+        }
+    }
+
+    /// The scheduler sleeps for an hour between checks. A purge wakes it so
+    /// the session is not left without a recovery copy until then.
+    #[tokio::test]
+    async fn a_purge_wakes_the_backup_scheduler() {
+        let directory = temp_dir();
+        let database_path = directory.join("cubby.db");
+        write_clips_file(&database_path, 2).await;
+
+        purge_rolling_backup_at(&database_path, remove_backup_file).await;
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            super::ROLLING_BACKUP_WAKE.notified(),
+        )
+        .await
+        .expect("a purge must wake the scheduler");
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    /// If neither the removal nor the immediate replacement works, the purge
+    /// stays pending: the next tick replaces the backup even though it looks
+    /// fresh and the guard would refuse it.
+    #[tokio::test]
+    async fn a_purge_that_could_not_finish_is_retried_by_the_next_tick() {
+        let directory = temp_dir();
+        let database_path = directory.join("cubby.db");
+        let backup = rolling_backup_path(&database_path);
+        write_clips_file(&backup, 1000).await;
+        write_clips_file(&database_path, 2).await;
+
+        // What a failed removal leaves behind when the replacement fails too.
+        super::set_backup_must_be_replaced(&database_path, true);
+
+        let scheduler =
+            RollingBackupScheduler::with_max_age(database_path.clone(), Duration::from_secs(3600));
+        assert_eq!(
+            scheduler.tick(modified_time(&backup)).await,
+            RollingBackupTick::Refreshed,
+            "a pending purge overrides both the freshness gate and the guard"
+        );
+        assert_eq!(count_clips_in_file(&backup).await, Some(2));
+        assert!(!super::backup_must_be_replaced(&database_path));
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    /// The pool sets its journal mode explicitly. Everything around it
+    /// (sidecar quarantine, reclaim's checkpoint, the backup snapshot) is
+    /// written for WAL.
+    #[tokio::test]
+    async fn the_history_database_opens_in_wal_mode() {
+        let directory = temp_dir();
+        let database_path = directory.join("cubby.db");
+        let (database, _notices) = Database::new(database_path.to_str().unwrap())
+            .await
+            .expect("database should open");
+
+        let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(&database.pool)
+            .await
+            .unwrap();
+        assert_eq!(mode.to_ascii_lowercase(), "wal");
+        assert_eq!(database.db_path.as_deref(), Some(database_path.as_path()));
+
+        database.pool.close().await;
         let _ = std::fs::remove_dir_all(directory);
     }
 

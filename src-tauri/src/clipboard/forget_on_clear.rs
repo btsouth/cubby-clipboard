@@ -60,6 +60,21 @@ pub(crate) fn select_forget_attempt<T>(
     }
 }
 
+/// The forget-on-clear target a stored capture leaves behind, if any.
+///
+/// Forget-on-clear exists to forget the copy that was just made: a password
+/// manager copies a secret and empties the clipboard a few seconds later. It
+/// must only ever remove a clip that this capture put into history.
+///
+/// Re-copying content that is already stored resolves to the existing row. If
+/// that row became the target, a clipboard clear within the window deleted a
+/// clip the user had kept for months, along with its note and folder, because
+/// the same string was copied again. So a capture that only touched an existing
+/// row leaves no target at all, which also stops an older target from firing.
+pub(crate) fn forget_target_after_capture<T>(capture: T, added_to_history: bool) -> Option<T> {
+    added_to_history.then_some(capture)
+}
+
 /// Remaining attempts after this one failed. `None` means stop restoring and
 /// waiting — a password manager only clears once (SBS-1003).
 pub(crate) fn next_forget_attempts(attempts_left: u8) -> Option<u8> {
@@ -98,6 +113,24 @@ mod tests {
             ForgetClipLookup::Found { row: (0, 0), taken } => assert_eq!(taken, "clip-uuid"),
             other => panic!("found row must keep the marker for the delete path, got {other:?}"),
         }
+    }
+
+    /// The data-loss case: a token the user filed months ago is copied again
+    /// and the clipboard is cleared. The existing row must not be the target.
+    #[test]
+    fn a_recopy_of_a_stored_clip_leaves_no_forget_target() {
+        assert_eq!(
+            super::forget_target_after_capture("kept-for-months", false),
+            None
+        );
+    }
+
+    #[test]
+    fn a_capture_that_added_a_clip_becomes_the_forget_target() {
+        assert_eq!(
+            super::forget_target_after_capture("fresh-password", true),
+            Some("fresh-password")
+        );
     }
 
     #[test]
