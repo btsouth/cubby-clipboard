@@ -3423,10 +3423,14 @@ async fn process_clipboard_clear(
     );
 
     // Forgetting a password means it is gone from the rolling backup as well.
-    // The purge can wait on a backup that is being written, so the clipboard
-    // lock is released first: capture must not stall behind it.
+    // The purge can wait on a backup that is being written. Releasing the
+    // clipboard lock is not enough: the listener awaits this function, so it
+    // would stop reading events for as long as the snapshot runs. The purge
+    // runs on its own task, still after the delete has committed.
     drop(sync_guard);
-    db.purge_rolling_backup().await;
+    tauri::async_runtime::spawn(async move {
+        db.purge_rolling_backup().await;
+    });
 }
 
 /// SBS-1003: a password manager clears once. Restoring the marker without a
@@ -4647,6 +4651,10 @@ mod tests {
             .find("db.purge_rolling_backup().await")
             .expect("forget-on-clear must purge the rolling backup");
         assert!(commit < unlock && unlock < purge);
+        assert!(
+            body[unlock..purge].contains("spawn(async move {"),
+            "the purge must not hold up the clipboard listener that awaits this"
+        );
     }
 
     /// The thumbnail is decoded on the capture path, under `CLIPBOARD_SYNC`.
