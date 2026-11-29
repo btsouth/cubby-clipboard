@@ -40,13 +40,11 @@ pub(crate) fn is_managed_image_path(image_dir: &Path, file_path: &str) -> bool {
 ///   a device in any directory, with or without an extension.
 fn stored_file_name(file_path: &str) -> Option<&str> {
     let name = file_path.rsplit(['/', '\\']).next()?;
-    if name.is_empty() || name == "." || name == ".." || name.contains(':') {
+    if name.contains(':') || name.ends_with(['.', ' ']) || is_reserved_device_name(name) {
         return None;
     }
-    if name.ends_with(['.', ' ']) || is_reserved_device_name(name) {
-        return None;
-    }
-    // The host's own parser must agree it is a single normal component.
+    // The host's own parser must agree it is a single normal component, which
+    // also refuses an empty name, `.` and `..`.
     let mut components = Path::new(name).components();
     match (components.next(), components.next()) {
         (Some(std::path::Component::Normal(only)), None) if only == name => Some(name),
