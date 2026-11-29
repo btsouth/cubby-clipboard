@@ -45,6 +45,36 @@ describe('FlyoutHeader folder filter', () => {
     expect(document.activeElement).not.toBe(select);
   });
 
+  it('keeps focus while Up and Down step through folders, and lets go on Enter', () => {
+    const props = headerProps({
+      folders: [
+        { id: 'work', name: 'Work', icon: null, color: null, is_system: false, item_count: 2 },
+        { id: 'home', name: 'Home', icon: null, color: null, is_system: false, item_count: 1 },
+      ],
+    });
+    render(<FlyoutHeader {...props} />);
+    const select = screen.getByRole('combobox', { name: 'Filter by folder' });
+    select.focus();
+
+    // A closed select on Windows changes value on each arrow step.
+    fireEvent.keyDown(select, { key: 'ArrowDown' });
+    fireEvent.change(select, { target: { value: 'work' } });
+    expect(document.activeElement).toBe(select);
+    fireEvent.keyDown(select, { key: 'ArrowDown' });
+    fireEvent.change(select, { target: { value: 'home' } });
+    expect(document.activeElement).toBe(select);
+    expect(props.onSelectFolder).toHaveBeenLastCalledWith('home');
+
+    fireEvent.keyDown(select, { key: 'Enter' });
+    expect(document.activeElement).not.toBe(select);
+
+    // A pointer choice after that still hands the keyboard back at once.
+    select.focus();
+    fireEvent.pointerDown(select);
+    fireEvent.change(select, { target: { value: 'work' } });
+    expect(document.activeElement).not.toBe(select);
+  });
+
   it('releases focus after Escape closes its popup, and only then', () => {
     vi.useFakeTimers();
     render(<FlyoutHeader {...headerProps()} />);

@@ -1,3 +1,4 @@
+import { useRef } from 'react';
 import { FolderItem } from '../types';
 import {
   ChevronDown,
@@ -48,6 +49,11 @@ export function FlyoutHeader({
   selectedClipId,
   hasClipListbox,
 }: FlyoutHeaderProps) {
+  // On Windows a focused, closed select changes its value on each Up or Down
+  // and fires change every step. Those steps are not a finished choice, so
+  // the select keeps focus for the next step until Enter.
+  const steppingFolderWithKeys = useRef(false);
+
   return (
     <header className="drag-area shrink-0 px-3 pb-2 pt-3">
       <div className="no-drag flex h-10 items-center gap-2 rounded-[10px] border border-white/[0.08] bg-white/[0.055] px-3 transition-colors focus-within:border-primary/45 focus-within:bg-white/[0.07]">
@@ -118,9 +124,25 @@ export function FlyoutHeader({
                 // The choice is made, so hand the keyboard back to the list.
                 // Left focused, the select turns Up and Down into "change
                 // folder" and swallows Escape.
-                event.currentTarget.blur();
+                if (!steppingFolderWithKeys.current) event.currentTarget.blur();
+              }}
+              onPointerDown={() => {
+                steppingFolderWithKeys.current = false;
+              }}
+              onBlur={() => {
+                steppingFolderWithKeys.current = false;
               }}
               onKeyDown={(event) => {
+                const stepKeys = ['ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown'];
+                if (stepKeys.includes(event.key) && !event.altKey) {
+                  steppingFolderWithKeys.current = true;
+                  return;
+                }
+                if (event.key === 'Enter' && steppingFolderWithKeys.current) {
+                  event.preventDefault();
+                  event.currentTarget.blur();
+                  return;
+                }
                 // Escape closes the select's own popup first. Dropping focus
                 // afterwards means the next Escape closes the flyout.
                 if (event.key === 'Escape') {
