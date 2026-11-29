@@ -208,6 +208,11 @@ pub struct ClipboardItem {
     pub metadata: Option<String>,
     pub has_ocr_text: bool,
     pub ocr_match: Option<OcrMatch>,
+    // Where a text search result matched, when the match is not in the short
+    // preview the row already shows. None outside search, for images, and for
+    // hidden rows.
+    #[serde(default)]
+    pub text_match: Option<OcrMatch>,
     // Word boxes to highlight on an image search result whose OCR text matched
     // the query (SOU-242 phase 2). None for non-image or non-matching results.
     pub ocr_highlights: Option<OcrHighlights>,

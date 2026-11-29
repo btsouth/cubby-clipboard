@@ -107,7 +107,8 @@ mod forget_on_clear;
 mod snapshot_channel;
 mod snapshot_queue;
 use forget_on_clear::{
-    next_forget_attempts, select_forget_attempt, ForgetAttempt, ForgetClipLookup,
+    forget_target_after_capture, next_forget_attempts, select_forget_attempt, ForgetAttempt,
+    ForgetClipLookup,
 };
 use snapshot_queue::SizedPayload;
 mod ignore_hash;
@@ -1733,11 +1734,10 @@ fn read_clipboard_image(
     let png_format = registered_png_format();
     if crate::clipboard_reader::available(png_format) {
         let png_result = reader.bytes(png_format).and_then(|png_bytes| {
-            let (width, height) = image::io::Reader::new(Cursor::new(&png_bytes))
-                .with_guessed_format()
-                .map_err(|e| e.to_string())?
-                .into_dimensions()
-                .map_err(|e| e.to_string())?;
+            // Read from the header only, and refused here if it declares more
+            // than Cubby will decode: these bytes are stored as-is and decoded
+            // later for the thumbnail and again at paste.
+            let (width, height) = crate::image_limits::encoded_dimensions(&png_bytes)?;
             Ok(ClipboardImageRead {
                 raw_hash: calculate_hash(&png_bytes),
                 png_bytes,
@@ -1821,6 +1821,11 @@ pub(crate) fn decode_clipboard_dib(
         image_capture::codecs::bmp::BmpDecoder::new_without_file_header(Cursor::new(bytes))
     }
     .map_err(|e| e.to_string())?;
+    // The decoder has only read the header so far. `from_decoder` allocates the
+    // whole pixel buffer from the dimensions it declares, so check them first:
+    // a 40-byte header can ask for gigabytes.
+    let (width, height) = image_capture::ImageDecoder::dimensions(&decoder);
+    crate::image_limits::check_dimensions(width, height)?;
     image_capture::DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())
 }
 
@@ -2122,6 +2127,7 @@ pub(crate) fn set_clipboard_image_png(png_bytes: &[u8]) -> Result<(), String> {
 
     #[cfg(not(target_os = "windows"))]
     {
+        crate::image_limits::encoded_dimensions(png_bytes)?;
         let image = RustImageData::from_bytes(png_bytes).map_err(|e| e.to_string())?;
         ClipboardContext::new()
             .and_then(|context| context.set_image(image))
@@ -2147,9 +2153,7 @@ struct PreparedImageFormats<'a> {
 
 #[cfg(target_os = "windows")]
 fn prepare_image_clipboard_formats(png_bytes: &[u8]) -> Result<PreparedImageFormats<'_>, String> {
-    let rgba = image::load_from_memory(png_bytes)
-        .map_err(|e| e.to_string())?
-        .into_rgba8();
+    let rgba = crate::image_limits::decode_within_limits(png_bytes)?.into_rgba8();
     let dib = rgba_to_cf_dib(rgba.width(), rgba.height(), rgba.as_raw())?;
     let png_format = registered_png_format();
     if png_format == 0 {
@@ -2840,8 +2844,8 @@ async fn process_clipboard_snapshot(
     // error rather than as what it is. Since we cannot tell whether the clip
     // already exists, skip this capture and say so: one recorded miss beats
     // either a duplicate or a confusing failure further down.
-    let existing_uuid: Option<String> = match sqlx::query_scalar::<_, String>(
-        r#"SELECT uuid FROM clips WHERE content_hash = ?"#,
+    let existing: Option<(String, i64)> = match sqlx::query_as::<_, (String, i64)>(
+        r#"SELECT uuid, COALESCE(is_deleted, 0) FROM clips WHERE content_hash = ?"#,
     )
     .bind(&storage_hash)
     .fetch_optional(pool)
@@ -2860,6 +2864,10 @@ async fn process_clipboard_snapshot(
         }
     };
     let db_lookup_ms = db_lookup_started.elapsed().as_millis();
+    // A soft-deleted row is not in history as far as the user can see. This
+    // capture brings it back, so for forget-on-clear it counts as new.
+    let revived_deleted = existing.as_ref().is_some_and(|(_, deleted)| *deleted != 0);
+    let existing_uuid = existing.map(|(uuid, _)| uuid);
 
     let db_write_started = std::time::Instant::now();
     let (emitted_id, inserted_new) = if let Some(existing_id) = existing_uuid {
@@ -3122,14 +3130,19 @@ async fn process_clipboard_snapshot(
         );
     }
 
-    // Remember this capture so a short-lived auto-clear can forget it (SOU-316).
+    // Remember this capture so a short-lived auto-clear can forget it (SOU-316),
+    // but only when it added a clip. A re-copy of content already in history
+    // must never make that older, deliberately kept clip the target.
     let credential_like = clip_type == "text"
         && std::str::from_utf8(&clip_content).is_ok_and(crate::secrets::looks_like_credential);
-    *LAST_ACCEPTED_CAPTURE.lock() = Some(RecentCapture {
-        uuid: emitted_id.clone(),
-        captured_at: Instant::now(),
-        credential_like,
-    });
+    *LAST_ACCEPTED_CAPTURE.lock() = forget_target_after_capture(
+        RecentCapture {
+            uuid: emitted_id.clone(),
+            captured_at: Instant::now(),
+            credential_like,
+        },
+        inserted_new || revived_deleted,
+    );
 
     let emit_started = Instant::now();
     let _ = app.emit(
@@ -3238,7 +3251,7 @@ async fn process_clipboard_clear(
         schedule_forget_retry(app, db, sequence, attempts_left, recent);
     };
 
-    let _guard = CLIPBOARD_SYNC.lock().await;
+    let sync_guard = CLIPBOARD_SYNC.lock().await;
     let pool = &db.pool;
 
     // A failed SELECT must not be read as "already gone". unwrap_or(None)
@@ -3394,6 +3407,12 @@ async fn process_clipboard_clear(
             "forgotten_on_clear": true,
         }),
     );
+
+    // Forgetting a password means it is gone from the rolling backup as well.
+    // The purge can wait on a backup that is being written, so the clipboard
+    // lock is released first: capture must not stall behind it.
+    drop(sync_guard);
+    db.purge_rolling_backup().await;
 }
 
 /// SBS-1003: a password manager clears once. Restoring the marker without a
@@ -3482,7 +3501,7 @@ pub(crate) async fn replace_clip_formats(
 }
 
 pub fn create_image_preview(png_bytes: &[u8]) -> Result<Vec<u8>, String> {
-    let image = image::load_from_memory(png_bytes).map_err(|e| e.to_string())?;
+    let image = crate::image_limits::decode_within_limits(png_bytes)?;
     let preview = image.thumbnail(320, 220);
     let mut bytes = std::io::Cursor::new(Vec::new());
     preview
@@ -4559,6 +4578,106 @@ mod tests {
         assert!(decoded.width() <= 320 && decoded.height() <= 220);
     }
 
+    /// Forget-on-clear may only target a clip the capture itself added. This
+    /// pins the call site: the marker is set through
+    /// `forget_target_after_capture`, keyed on whether the row is new, and
+    /// never assigned unconditionally again.
+    #[test]
+    fn a_capture_only_arms_forget_on_clear_for_a_clip_it_added() {
+        let src = include_str!("clipboard.rs");
+        let start = src
+            .find("async fn process_clipboard_snapshot")
+            .expect("processor");
+        let end = src[start..]
+            .find("async fn process_clipboard_clear")
+            .expect("clear processor follows snapshot processor")
+            + start;
+        let body = &src[start..end];
+
+        let armed = body
+            .find("*LAST_ACCEPTED_CAPTURE.lock() = forget_target_after_capture(")
+            .expect("the marker must be set through forget_target_after_capture");
+        let call_end = body[armed..].find(");").expect("call ends") + armed;
+        assert!(
+            body[armed..call_end].contains("inserted_new || revived_deleted"),
+            "the marker must depend on whether this capture added the clip"
+        );
+        let unconditional = ["*LAST_ACCEPTED_CAPTURE.lock() = ", "Some(RecentCapture"].concat();
+        assert!(
+            !body.contains(&unconditional),
+            "an existing row must never become the forget-on-clear target"
+        );
+    }
+
+    /// A forgotten password must not survive in `cubby.db.bak`. Pins the call
+    /// site: the forget path purges the rolling backup, after its delete has
+    /// committed and without holding the clipboard lock while it waits.
+    #[test]
+    fn forget_on_clear_purges_the_rolling_backup_after_the_delete_commits() {
+        let src = include_str!("clipboard.rs");
+        let start = src
+            .find("async fn process_clipboard_clear")
+            .expect("clear processor");
+        let end = src[start..].find("\n}\n").expect("clear processor ends") + start;
+        let body = &src[start..end];
+
+        let commit = body
+            .find("transaction.commit().await")
+            .expect("the forget delete commits");
+        let unlock = body
+            .find("drop(sync_guard);")
+            .expect("the clipboard lock is released before the purge");
+        let purge = body
+            .find("db.purge_rolling_backup().await")
+            .expect("forget-on-clear must purge the rolling backup");
+        assert!(commit < unlock && unlock < purge);
+    }
+
+    /// The thumbnail is decoded on the capture path, under `CLIPBOARD_SYNC`.
+    /// A header that declares gigabytes of pixels must be refused there, not
+    /// handed to the decoder.
+    #[test]
+    fn the_thumbnail_refuses_an_image_over_the_decode_limits() {
+        let hostile = crate::image_limits::test_images::png_declaring(60_000, 60_000);
+        let error = super::create_image_preview(&hostile).unwrap_err();
+        assert!(error.contains("exceed the safe decode limit"), "{error}");
+
+        let ordinary = crate::image_limits::test_images::png(64, 48);
+        let preview = super::create_image_preview(&ordinary).expect("ordinary image previews");
+        assert_eq!(&preview[..8], b"\x89PNG\r\n\x1a\n");
+    }
+
+    /// `CF_DIB` from any clipboard owner, a remote RDP peer included. The BMP
+    /// decoder accepts up to 65535 x 65535 and allocates it all up front.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_dib_declaring_huge_dimensions_is_refused_before_it_is_decoded() {
+        use crate::image_limits::test_images::dib_declaring;
+        // Bottom-up, top-down (negative height), and in range per side but
+        // over the pixel budget.
+        for (width, height) in [(60_000, 60_000), (60_000, -60_000), (8000, 8000)] {
+            let error = super::decode_clipboard_dib(dib_declaring(width, height))
+                .expect_err("an oversized DIB must be refused");
+            assert!(
+                error.contains("exceed the safe decode limit"),
+                "{width}x{height} must be stopped by the limit, not by a decode failure: {error}"
+            );
+        }
+    }
+
+    /// Paste decodes the stored PNG again to build `CF_DIB`. An original that
+    /// is over the limits (stored by an older version, or imported) is refused
+    /// with the clipboard left untouched.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn paste_refuses_a_stored_image_over_the_decode_limits() {
+        let hostile = crate::image_limits::test_images::png_declaring(60_000, 60_000);
+        let Err(error) = super::prepare_image_clipboard_formats(&hostile) else {
+            panic!("an oversized stored image must not be decoded for paste");
+        };
+        assert!(error.contains("exceed the safe decode limit"), "{error}");
+    }
+
     /// Re-introducing `create_image_preview` above the discard gates in
     /// [`super::process_clipboard_snapshot`] makes these assertions fail.
     #[test]
@@ -5604,6 +5723,7 @@ mod tests {
                 image_dir: std::env::temp_dir()
                     .join(format!("cubby-sbs-769-{}", uuid::Uuid::new_v4())),
                 search_index: Arc::new(crate::search_index::SearchIndex::default()),
+                db_path: None,
             };
             database.migrate().await.expect("migration should succeed");
             database

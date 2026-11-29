@@ -1,5 +1,5 @@
 use crate::database::Database;
-use crate::managed_image::is_managed_image_path;
+use crate::managed_image::resolve_clip_image_path;
 use once_cell::sync::Lazy;
 use serde::Serialize;
 use sqlx::{Row, SqlitePool};
@@ -279,6 +279,19 @@ pub async fn retry_failed_ocr(db: State<'_, Arc<Database>>) -> Result<u64, Strin
 /// recovery that an inline call would sidestep.
 #[tauri::command]
 pub async fn rescan_clip_ocr(id: String, db: State<'_, Arc<Database>>) -> Result<(), String> {
+    rescan_clip_ocr_in_pool(&db.pool, &id).await?;
+    WORK_AVAILABLE.notify_one();
+    Ok(())
+}
+
+/// Requeue one image that has no recognized text.
+///
+/// The queue only ever claims rows where `ocr_text IS NULL`, so an image that
+/// already has text must not be flipped to `pending`: nothing would claim it,
+/// the queue would report one pending item forever, and retention keeps the
+/// thumbnail and text of an aged-out image only when its status is
+/// `completed`. Its text is left alone and the call is refused instead.
+async fn rescan_clip_ocr_in_pool(pool: &SqlitePool, id: &str) -> Result<(), String> {
     let result = sqlx::query(
         r#"
         UPDATE clips
@@ -286,19 +299,28 @@ pub async fn rescan_clip_ocr(id: String, db: State<'_, Arc<Database>>) -> Result
             ocr_attempts = 0,
             ocr_next_retry_at = NULL,
             ocr_error_kind = NULL
-        WHERE uuid = ? AND clip_type = 'image'
+        WHERE uuid = ? AND clip_type = 'image' AND ocr_text IS NULL
         "#,
     )
-    .bind(&id)
-    .execute(&db.pool)
+    .bind(id)
+    .execute(pool)
     .await
     .map_err(|error| error.to_string())?;
 
-    if result.rows_affected() == 0 {
-        return Err("That clip is not an image".to_string());
+    if result.rows_affected() > 0 {
+        return Ok(());
     }
-    WORK_AVAILABLE.notify_one();
-    Ok(())
+
+    let is_image: Option<bool> =
+        sqlx::query_scalar("SELECT clip_type = 'image' FROM clips WHERE uuid = ?")
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|error| error.to_string())?;
+    match is_image {
+        Some(true) => Err("This image already has recognized text".to_string()),
+        _ => Err("That clip is not an image".to_string()),
+    }
 }
 
 async fn load_paused(pool: &SqlitePool) -> Result<bool, String> {
@@ -453,11 +475,13 @@ fn load_image(
     file_path: Option<&str>,
     full_content: &[u8],
 ) -> Result<Vec<u8>, String> {
+    // Only ever a file inside the managed image directory, found by name when
+    // the recorded absolute path predates a move of the data folder.
     if let Some(path) = file_path
         .filter(|path| !path.is_empty())
-        .filter(|path| is_managed_image_path(image_dir, path))
+        .and_then(|path| resolve_clip_image_path(image_dir, path))
     {
-        if let Ok(image) = crate::clipboard::read_full_image_file(crypto, path) {
+        if let Ok(image) = crate::clipboard::read_full_image_file(crypto, &path.to_string_lossy()) {
             return Ok(image);
         }
     }
@@ -605,8 +629,9 @@ fn classify_failure(error: &str) -> OcrFailureKind {
 #[cfg(test)]
 mod tests {
     use super::{
-        claim_next, classify_failure, load_paused, mark_completed, recover_processing_jobs,
-        reprocess_existing_for_linebreaks, retry_delay_seconds, OcrFailureKind,
+        claim_next, classify_failure, load_image, load_paused, mark_completed,
+        recover_processing_jobs, reprocess_existing_for_linebreaks, rescan_clip_ocr_in_pool,
+        retry_delay_seconds, OcrFailureKind,
     };
     use crate::crypto::CryptoManager;
     use crate::database::Database;
@@ -624,6 +649,7 @@ mod tests {
             crypto: Arc::new(CryptoManager::ephemeral()),
             image_dir: std::env::temp_dir().join(format!("cubby-ocr-{}", uuid::Uuid::new_v4())),
             search_index: Arc::new(crate::search_index::SearchIndex::default()),
+            db_path: None,
         };
         database.migrate().await.expect("migration should succeed");
         database
@@ -649,6 +675,116 @@ mod tests {
             .execute(&database.pool)
             .await
             .expect("image payload should insert");
+    }
+
+    async fn ocr_state(database: &Database, uuid: &str) -> (Option<String>, Option<String>) {
+        sqlx::query_as("SELECT ocr_status, ocr_text FROM clips WHERE uuid = ?")
+            .bind(uuid)
+            .fetch_one(&database.pool)
+            .await
+            .expect("ocr state should load")
+    }
+
+    /// "Scan text" on an image the automatic pass gave up on puts it back in
+    /// the queue, where the worker can claim it.
+    #[tokio::test]
+    async fn rescanning_an_image_without_text_requeues_it() {
+        let database = test_database().await;
+        insert_image(&database, "failed", Some("failed")).await;
+        sqlx::query(
+            "UPDATE clips SET ocr_attempts = 3, ocr_error_kind = 'engine' WHERE uuid = 'failed'",
+        )
+        .execute(&database.pool)
+        .await
+        .unwrap();
+
+        rescan_clip_ocr_in_pool(&database.pool, "failed")
+            .await
+            .expect("an image without text should requeue");
+
+        let job = claim_next(&database.pool)
+            .await
+            .expect("claim should succeed")
+            .expect("the requeued image should be claimable");
+        assert_eq!(job.clip_uuid, "failed");
+        assert_eq!(job.attempts, 1, "a rescan starts the attempt count over");
+    }
+
+    /// An image that already has text used to be flipped to `pending`, where
+    /// nothing could ever claim it (the queue only takes `ocr_text IS NULL`).
+    /// It stayed pending forever and lost retention's keep-the-text path.
+    #[tokio::test]
+    async fn rescanning_an_image_that_has_text_leaves_it_completed() {
+        let database = test_database().await;
+        insert_image(&database, "read", Some("completed")).await;
+        sqlx::query("UPDATE clips SET ocr_text = 'CUB1:recognized' WHERE uuid = 'read'")
+            .execute(&database.pool)
+            .await
+            .unwrap();
+
+        let error = rescan_clip_ocr_in_pool(&database.pool, "read")
+            .await
+            .expect_err("there is nothing to scan for");
+        assert_eq!(error, "This image already has recognized text");
+
+        assert_eq!(
+            ocr_state(&database, "read").await,
+            (
+                Some("completed".to_string()),
+                Some("CUB1:recognized".to_string())
+            ),
+            "the status and the recognized text are untouched"
+        );
+        assert!(
+            claim_next(&database.pool).await.unwrap().is_none(),
+            "nothing is left stranded in the queue"
+        );
+    }
+
+    #[tokio::test]
+    async fn rescanning_something_that_is_not_an_image_is_refused() {
+        let database = test_database().await;
+        sqlx::query(
+            "INSERT INTO clips (uuid, clip_type, content, text_preview, content_hash) VALUES ('note', 'text', x'31', '', 'hash-note')",
+        )
+        .execute(&database.pool)
+        .await
+        .unwrap();
+
+        for id in ["note", "no-such-clip"] {
+            assert_eq!(
+                rescan_clip_ocr_in_pool(&database.pool, id).await,
+                Err("That clip is not an image".to_string())
+            );
+        }
+    }
+
+    /// OCR reads only from the managed image directory. When the data folder
+    /// has moved, the recorded absolute path is stale but the file is still
+    /// there under the same name.
+    #[test]
+    fn ocr_finds_an_original_whose_recorded_path_predates_a_folder_move() {
+        let crypto = CryptoManager::ephemeral();
+        let root = std::env::temp_dir().join(format!("cubby-ocr-moved-{}", uuid::Uuid::new_v4()));
+        let image_dir = root.join("images");
+        std::fs::create_dir_all(&image_dir).unwrap();
+        crate::image_persist::persist_full_image_file(&crypto, &image_dir, "shot", b"original")
+            .expect("original should persist");
+        let stale = root
+            .join("where-it-used-to-be")
+            .join("images")
+            .join("shot.cubby");
+
+        let loaded = load_image(&crypto, &image_dir, Some(&stale.to_string_lossy()), b"");
+        assert_eq!(loaded.as_deref(), Ok(b"original".as_slice()));
+
+        // Outside the managed directory and not in it by name: still refused.
+        let outside = root.join("outside.cubby");
+        std::fs::copy(image_dir.join("shot.cubby"), &outside).unwrap();
+        std::fs::remove_file(image_dir.join("shot.cubby")).unwrap();
+        let refused = load_image(&crypto, &image_dir, Some(&outside.to_string_lossy()), b"");
+        assert_eq!(refused, Err("stored image is missing".to_string()));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]

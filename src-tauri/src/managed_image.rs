@@ -8,7 +8,7 @@
 //! `rustc --test src-tauri/src/managed_image.rs` can prove the guard on Linux.
 //! Windows CI runs the same tests via `cargo test --all-targets`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub(crate) fn is_managed_image_path(image_dir: &Path, file_path: &str) -> bool {
     let Ok(managed_dir) = image_dir.canonicalize() else {
@@ -23,7 +23,39 @@ pub(crate) fn is_managed_image_path(image_dir: &Path, file_path: &str) -> bool {
         .unwrap_or(false)
 }
 
-pub(crate) fn remove_full_image_file(file_path: &str) {
+/// The final component of a stored path, whichever separator wrote it.
+///
+/// Split by hand rather than with `Path::file_name` so a path recorded on
+/// Windows (`E:\Cubby\data\images\x.cubby`) resolves the same way under any
+/// host the tests run on.
+fn stored_file_name(file_path: &str) -> Option<&str> {
+    let name = file_path.rsplit(['/', '\\']).next()?;
+    (!name.is_empty() && name != "." && name != "..").then_some(name)
+}
+
+/// Where the original named by `clip_images.file_path` lives today.
+///
+/// The column holds the absolute path the original was written to. That path
+/// goes stale as soon as the data folder moves: a portable copy plugged in
+/// under another drive letter, or a renamed or relocated portable folder. The
+/// file is still in the managed image directory under the same name, so a
+/// stale path is resolved to `image_dir/<file name>`.
+///
+/// Returns `None` when the stored path is outside the managed directory and no
+/// file of that name exists inside it. The result is always inside `image_dir`,
+/// so resolving never widens what the delete guard below may unlink (SBS-987).
+pub(crate) fn resolve_clip_image_path(image_dir: &Path, file_path: &str) -> Option<PathBuf> {
+    if file_path.is_empty() {
+        return None;
+    }
+    if is_managed_image_path(image_dir, file_path) {
+        return Some(PathBuf::from(file_path));
+    }
+    let relocated = image_dir.join(stored_file_name(file_path)?);
+    relocated.is_file().then_some(relocated)
+}
+
+pub(crate) fn remove_full_image_file(file_path: &Path) {
     if let Err(error) = std::fs::remove_file(file_path) {
         if error.kind() != std::io::ErrorKind::NotFound {
             warn_delete_failed(&error);
@@ -31,15 +63,21 @@ pub(crate) fn remove_full_image_file(file_path: &str) {
     }
 }
 
-/// Delete stored clipboard images, skipping any path that is not inside
-/// `image_dir`. Empty strings are ignored. An unmanaged path is left on disk
-/// and (in production) logged.
+/// Delete stored clipboard images, skipping any path that does not resolve to
+/// a file inside `image_dir`. Empty strings are ignored. An unmanaged path is
+/// left on disk and (in production) logged.
+///
+/// A path whose folder has moved is deleted at its current location. Skipping
+/// it as unmanaged left every encrypted original on disk after Delete, Clear
+/// all history, retention and forget-on-clear had removed its row.
 pub(crate) fn remove_clip_image_files(image_dir: &Path, image_paths: Vec<String>) {
     for path in image_paths {
-        if !path.is_empty() && is_managed_image_path(image_dir, &path) {
-            remove_full_image_file(&path);
-        } else if !path.is_empty() {
-            warn_skipped_unmanaged(&path);
+        if path.is_empty() {
+            continue;
+        }
+        match resolve_clip_image_path(image_dir, &path) {
+            Some(resolved) => remove_full_image_file(&resolved),
+            None => warn_skipped_unmanaged(&path),
         }
     }
 }
@@ -84,7 +122,10 @@ fn warn_delete_failed(_error: &std::io::Error) {}
 
 #[cfg(test)]
 mod tests {
-    use super::{is_managed_image_path, remove_clip_image_files, sanitize_path_for_log};
+    use super::{
+        is_managed_image_path, remove_clip_image_files, resolve_clip_image_path,
+        sanitize_path_for_log,
+    };
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn unique_root() -> std::path::PathBuf {
@@ -159,6 +200,105 @@ mod tests {
         assert!(
             std::path::Path::new(&escaped).exists(),
             "a .. escape must not be unlinked"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Portable mode keeps originals in `<exe dir>/data/images`. Moving that
+    /// folder, or plugging the stick in under another drive letter, leaves
+    /// every stored path pointing at a directory that no longer exists. The
+    /// original must still be found, and still be deleted with its clip.
+    #[test]
+    fn a_path_from_before_the_data_folder_moved_resolves_into_the_current_folder() {
+        let root = unique_root();
+        let image_dir = root.join("moved").join("images");
+        std::fs::create_dir_all(&image_dir).unwrap();
+        let original = image_dir.join("3f2a.cubby");
+        std::fs::write(&original, b"encrypted original").unwrap();
+
+        // Recorded while the folder lived somewhere that is gone now, in both
+        // separator styles.
+        let gone = root.join("old-location").join("images").join("3f2a.cubby");
+        let stale_paths = [
+            gone.to_string_lossy().to_string(),
+            "E:\\Cubby\\data\\images\\3f2a.cubby".to_string(),
+        ];
+        for stale in &stale_paths {
+            assert_eq!(
+                resolve_clip_image_path(&image_dir, stale).as_deref(),
+                Some(original.as_path()),
+                "{stale} should resolve to the file in the current image directory"
+            );
+        }
+
+        remove_clip_image_files(&image_dir, vec![stale_paths[1].clone()]);
+        assert!(
+            !original.exists(),
+            "deleting a clip must remove its original even when the stored path is stale"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The stored folder still existing does not make it the right one: a
+    /// portable folder that was copied, not moved, leaves the old originals in
+    /// place. Reads and deletes belong to the current image directory.
+    #[test]
+    fn a_stale_path_whose_old_folder_still_exists_resolves_to_the_current_copy() {
+        let root = unique_root();
+        let old_dir = root.join("old").join("images");
+        let image_dir = root.join("new").join("images");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        std::fs::create_dir_all(&image_dir).unwrap();
+        let old_copy = old_dir.join("3f2a.cubby");
+        let current = image_dir.join("3f2a.cubby");
+        std::fs::write(&old_copy, b"old copy").unwrap();
+        std::fs::write(&current, b"current copy").unwrap();
+        let stored = old_copy.to_string_lossy().to_string();
+
+        assert_eq!(
+            resolve_clip_image_path(&image_dir, &stored).as_deref(),
+            Some(current.as_path())
+        );
+        remove_clip_image_files(&image_dir, vec![stored]);
+        assert!(!current.exists(), "the current copy is the one deleted");
+        assert!(
+            old_copy.exists(),
+            "a file outside the managed image directory is still never deleted"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Resolving by file name must not turn the guard into "delete anything
+    /// with a matching name": with no such file in the managed directory there
+    /// is nothing to resolve, and names that are not a plain file name are
+    /// refused outright.
+    #[test]
+    fn an_unmanaged_path_with_no_file_in_the_image_directory_does_not_resolve() {
+        let root = unique_root();
+        let image_dir = root.join("images");
+        let external_dir = root.join("external");
+        std::fs::create_dir_all(&image_dir).unwrap();
+        std::fs::create_dir_all(&external_dir).unwrap();
+        let external = external_dir.join("taxes.pdf");
+        std::fs::write(&external, b"do-not-delete").unwrap();
+
+        assert_eq!(
+            resolve_clip_image_path(&image_dir, &external.to_string_lossy()),
+            None
+        );
+        for unusable in ["", "/", "C:\\gone\\", "C:\\gone\\..", "gone/."] {
+            assert_eq!(
+                resolve_clip_image_path(&image_dir, unusable),
+                None,
+                "{unusable:?} names no file"
+            );
+        }
+        // A managed path resolves to itself whether or not the file is there,
+        // so a delete of an already-missing original stays a quiet no-op.
+        let missing = image_dir.join("missing.cubby");
+        assert_eq!(
+            resolve_clip_image_path(&image_dir, &missing.to_string_lossy()).as_deref(),
+            Some(missing.as_path())
         );
         let _ = std::fs::remove_dir_all(&root);
     }

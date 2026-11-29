@@ -5,6 +5,9 @@ export interface ClipDetails {
   content: string;
   ocr_text: string | null;
   image_expired: boolean;
+  /** The original file could not be found. `image_expired` is set as well, so
+   *  full-image actions are disabled; this is the reason to show instead. */
+  image_missing?: boolean;
   ocr_layout: OcrLayout | null;
   notes: string | null;
 }
@@ -95,4 +98,22 @@ export function withSavedOcrText(details: ClipDetails | null, text: string): Cli
     ocr_text: normalized,
     ocr_layout: words.length > 0 ? { ...details.ocr_layout, words } : null,
   };
+}
+
+/**
+ * Why a full image is unavailable, in the preview pane's words. Retention
+ * dropping the original and the original file having gone missing look the
+ * same in the pane (thumbnail only, Copy disabled) but are different things to
+ * tell the user.
+ */
+export function fullImageUnavailableNotice(
+  details: Pick<ClipDetails, 'image_expired' | 'image_missing'> | null | undefined
+): string | null {
+  if (details?.image_missing) {
+    return 'The original image file is missing. Only its thumbnail remains.';
+  }
+  if (details?.image_expired) {
+    return 'The full image expired by retention. Its recognized text was kept.';
+  }
+  return null;
 }

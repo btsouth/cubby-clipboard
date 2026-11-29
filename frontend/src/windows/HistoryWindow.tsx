@@ -14,6 +14,8 @@ import { useSystemAccent } from '../hooks/useSystemAccent';
 import { useRevealedClips } from '../hooks/useRevealedClips';
 import { collectBulkCopyText, type BulkCopyTextResult } from '../utils/bulkCopy';
 import { shortcutsSuspended } from '../utils/flyoutSearch';
+import { steppedSelection } from '../utils/listNavigation';
+import { historyListKeyAction } from '../utils/historyKeys';
 import { customRange, DATE_PRESET_LABELS, DatePreset, presetRange } from '../utils/dateRange';
 import { folderSelectionAfterReload } from '../utils/folderSelection';
 import { classifyKeyboardTarget } from '../utils/keyboardTarget';
@@ -753,7 +755,7 @@ export function HistoryWindow() {
       // buttons. App.tsx stands down the same way with useKeyboard's disabled
       // flag.
       if (shortcutsSuspended(event, bulkDeleteOpen)) return;
-      const { isEditing, isInteractive, isSearch } = classifyKeyboardTarget(
+      const { isEditing, isInteractive, isSearch, usesArrowKeys } = classifyKeyboardTarget(
         event.target,
         '[data-el="history-search-input"]'
       );
@@ -777,16 +779,31 @@ export function HistoryWindow() {
         document.querySelector<HTMLInputElement>('[data-el="history-search-input"]')?.focus();
         return;
       }
-      // The listbox is intentionally interactive, but its active descendant
-      // still uses History's Enter and Delete actions. Nested controls remain
-      // excluded because only the listbox element itself qualifies here.
-      if (isInteractive && !isClipListFocusOwner) return;
-      if (event.key === 'Enter' && selectedClipId) {
+      // Which keys reach the list from where is decided in one place
+      // (historyListKeyAction). The listbox is intentionally interactive, but
+      // its active descendant still uses History's Enter and Delete actions;
+      // nested controls stay excluded because only the listbox element itself
+      // counts as the focus owner.
+      const action = historyListKeyAction(
+        event,
+        { isInteractive, isSearch, usesArrowKeys },
+        isClipListFocusOwner
+      );
+      if (action === 'move-selection') {
+        if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
+        const nextId = steppedSelection(clipsRef.current, selectedClipId, event.key);
+        if (nextId) {
+          event.preventDefault();
+          setSelectedClipId(nextId);
+        }
+        return;
+      }
+      if (action === 'copy-selected' && selectedClipId) {
         event.preventDefault();
         handleCopy(selectedClipId, event.shiftKey);
         return;
       }
-      if (event.key === 'Delete' && selectedClipId) {
+      if (action === 'delete-selected' && selectedClipId) {
         event.preventDefault();
         handleDelete(selectedClipId);
       }
@@ -858,6 +875,9 @@ export function HistoryWindow() {
           <Search size={15} className="shrink-0 text-muted-foreground" />
           <input
             data-el="history-search-input"
+            // The window opens ready to search and to move through the list:
+            // Up, Down and Enter act on the selection from here.
+            autoFocus
             value={searchQuery}
             onChange={(event) => setSearchQuery(event.target.value)}
             placeholder="Search clipboard history"

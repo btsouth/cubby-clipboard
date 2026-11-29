@@ -631,7 +631,7 @@ export function PrivacyTab({ settings, updateSetting, onRetentionChange }: Priva
             />
           </SettingCard>
           <p className="ml-1 mt-2 text-xs text-muted-foreground">
-            {'Pinned items are always kept.'}
+            {'Pinned items and clips in folders are always kept.'}
           </p>
         </section>
 

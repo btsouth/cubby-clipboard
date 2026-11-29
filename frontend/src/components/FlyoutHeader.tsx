@@ -113,7 +113,21 @@ export function FlyoutHeader({
             />
             <select
               value={selectedFolder ?? ''}
-              onChange={(event) => onSelectFolder(event.target.value || null)}
+              onChange={(event) => {
+                onSelectFolder(event.target.value || null);
+                // The choice is made, so hand the keyboard back to the list.
+                // Left focused, the select turns Up and Down into "change
+                // folder" and swallows Escape.
+                event.currentTarget.blur();
+              }}
+              onKeyDown={(event) => {
+                // Escape closes the select's own popup first. Dropping focus
+                // afterwards means the next Escape closes the flyout.
+                if (event.key === 'Escape') {
+                  const select = event.currentTarget;
+                  window.setTimeout(() => select.blur(), 0);
+                }
+              }}
               className="h-8 max-w-[132px] appearance-none rounded-md border border-transparent bg-transparent py-0 pl-7 pr-6 text-xs text-muted-foreground outline-none transition-colors hover:border-white/[0.08] hover:bg-white/[0.05] hover:text-foreground"
               aria-label="Filter by folder"
             >

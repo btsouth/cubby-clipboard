@@ -219,7 +219,9 @@ fn extract_image(formats: &[(String, Vec<u8>)]) -> Option<Result<ImportedImage, 
         .find(|(name, _)| name.eq_ignore_ascii_case("PNG"));
     let mut png_error = None;
     if let Some((_, bytes)) = png {
-        match image::load_from_memory_with_format(bytes, image::ImageFormat::Png) {
+        // An import file is as untrusted as the clipboard: decode under the
+        // same size limits capture uses.
+        match crate::image_limits::decode_within_limits(bytes) {
             Ok(image) => {
                 return Some(Ok(ImportedImage {
                     png: bytes.clone(),
@@ -227,7 +229,7 @@ fn extract_image(formats: &[(String, Vec<u8>)]) -> Option<Result<ImportedImage, 
                     height: image.height(),
                 }));
             }
-            Err(error) => png_error = Some(error.to_string()),
+            Err(error) => png_error = Some(error),
         }
     }
 
@@ -367,16 +369,18 @@ async fn import_image_clip(
             return;
         }
     };
+    // The history date stays Ditto's. last_accessed is the keep-for clock, and
+    // it starts at the import so the first capture afterwards does not sweep
+    // everything older than the retention window.
     let created_at = unix_to_datetime(ldate);
     if let Err(error) = sqlx::query(
-        "INSERT INTO clips (uuid, clip_type, content, text_preview, content_hash, folder_id, is_deleted, is_thumbnail, source_app, source_icon, metadata, ocr_status, created_at, last_accessed, is_pinned) VALUES (?, 'image', ?, ?, ?, NULL, 0, 0, NULL, NULL, ?, 'pending', ?, ?, ?)",
+        "INSERT INTO clips (uuid, clip_type, content, text_preview, content_hash, folder_id, is_deleted, is_thumbnail, source_app, source_icon, metadata, ocr_status, created_at, last_accessed, is_pinned) VALUES (?, 'image', ?, ?, ?, NULL, 0, 0, NULL, NULL, ?, 'pending', ?, CURRENT_TIMESTAMP, ?)",
     )
     .bind(&uuid)
     .bind(&encrypted_preview)
     .bind(&encrypted_label)
     .bind(&content_hash)
     .bind(&encrypted_metadata)
-    .bind(&created_at)
     .bind(&created_at)
     .bind(i64::from(pinned))
     .execute(&mut *transaction)
@@ -648,7 +652,7 @@ pub async fn import_from_ditto(
         let insert = sqlx::query(
             r#"
             INSERT INTO clips (uuid, clip_type, content, text_preview, content_hash, folder_id, is_deleted, is_thumbnail, source_app, source_icon, metadata, created_at, last_accessed, is_pinned)
-            VALUES (?, 'text', ?, ?, ?, NULL, 0, 0, NULL, NULL, ?, ?, ?, ?)
+            VALUES (?, 'text', ?, ?, ?, NULL, 0, 0, NULL, NULL, ?, ?, CURRENT_TIMESTAMP, ?)
             "#,
         )
         .bind(&uuid)
@@ -656,7 +660,6 @@ pub async fn import_from_ditto(
         .bind(&encrypted_preview)
         .bind(&content_hash)
         .bind(&metadata)
-        .bind(&created_at)
         .bind(&created_at)
         .bind(is_pinned)
         .execute(&mut *transaction)
@@ -749,6 +752,32 @@ mod tests {
             .write_to(&mut bytes, image::ImageOutputFormat::Png)
             .unwrap();
         bytes.into_inner()
+    }
+
+    /// A Ditto database is an untrusted file. An image row that declares
+    /// gigabytes of pixels is reported as a bad image, not decoded.
+    #[test]
+    fn an_imported_image_over_the_decode_limits_is_refused() {
+        let hostile = crate::image_limits::test_images::png_declaring(60_000, 60_000);
+        let Some(Err(error)) = extract_image(&[("PNG".to_string(), hostile)]) else {
+            panic!("an oversized image must be refused");
+        };
+        assert!(error.contains("exceed the safe decode limit"), "{error}");
+
+        let Some(Ok(ordinary)) = extract_image(&[("PNG".to_string(), tiny_png())]) else {
+            panic!("an ordinary image imports");
+        };
+        assert_eq!((ordinary.width, ordinary.height), (2, 2));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn an_imported_dib_over_the_decode_limits_is_refused() {
+        let hostile = crate::image_limits::test_images::dib_declaring(60_000, 60_000);
+        let Some(Err(error)) = extract_image(&[("CF_DIB".to_string(), hostile)]) else {
+            panic!("an oversized bitmap must be refused");
+        };
+        assert!(error.contains("exceed the safe decode limit"), "{error}");
     }
 
     #[test]
@@ -847,7 +876,9 @@ mod tests {
                 ocr_status TEXT,
                 created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
                 last_accessed DATETIME DEFAULT CURRENT_TIMESTAMP,
-                is_pinned INTEGER NOT NULL DEFAULT 0
+                is_pinned INTEGER NOT NULL DEFAULT 0,
+                full_image_expired INTEGER NOT NULL DEFAULT 0,
+                ocr_text TEXT
             )
             "#,
         )
@@ -867,6 +898,7 @@ mod tests {
             crypto: Arc::new(CryptoManager::ephemeral()),
             image_dir: std::env::temp_dir().join(format!("cubby-ditto-test-{}", Uuid::new_v4())),
             search_index: Arc::new(crate::search_index::SearchIndex::default()),
+            db_path: None,
         };
 
         // Synthetic Ditto source DB (temp file; the importer opens it read-only).
@@ -1022,6 +1054,23 @@ mod tests {
             let original = db.crypto.decrypt(&encrypted_original).unwrap();
             assert_eq!(&original[..8], b"\x89PNG\r\n\x1a\n");
         }
+
+        // Every Ditto date here is years old. The keep-for clock starts at the
+        // import, so the default 30-day window must not sweep the imported
+        // history on the next capture, text or image.
+        let (deleted, removed_images) = crate::commands::enforce_retention_in_pool(&db.pool, 0, 30)
+            .await
+            .expect("retention runs");
+        assert_eq!(deleted, 0, "a just-imported history must not be age-swept");
+        assert!(removed_images.is_empty());
+        let oldest: String = sqlx::query_scalar("SELECT MAX(created_at) FROM clips")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            oldest, "2021-01-09 13:46:40",
+            "the visible history dates are still Ditto's"
+        );
 
         // Re-running as a dry run against the now-populated DB imports nothing.
         let dry = import_from_ditto(&db, ditto_path.to_str().unwrap(), true)

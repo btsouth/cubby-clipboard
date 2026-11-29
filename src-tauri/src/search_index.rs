@@ -57,11 +57,17 @@ impl SearchDocument {
         }
     }
 
-    fn contains(&self, query: &str) -> bool {
-        self.content.contains(query)
-            || self.preview.contains(query)
-            || self.ocr.contains(query)
-            || self.notes.contains(query)
+    fn contains(&self, term: &str) -> bool {
+        self.content.contains(term)
+            || self.preview.contains(term)
+            || self.ocr.contains(term)
+            || self.notes.contains(term)
+    }
+
+    /// Every term has to appear somewhere in the clip. The terms need not be
+    /// in the same field: one can match the text and another the note.
+    fn contains_all(&self, terms: &[String]) -> bool {
+        terms.iter().all(|term| self.contains(term))
     }
 
     fn trigrams(&self) -> HashSet<String> {
@@ -225,13 +231,14 @@ impl IndexState {
     }
 
     fn matches(&self, query: &str) -> HashSet<String> {
-        let query = normalize(query);
-        let query_trigrams = trigrams(&query);
+        let terms = search_terms(query);
+        let query_trigrams: HashSet<String> =
+            terms.iter().flat_map(|term| trigrams(term)).collect();
         if query_trigrams.is_empty() {
-            // Queries shorter than a trigram cannot use the index at all.
+            // No term is long enough to use the index at all.
             return self
                 .documents()
-                .filter(|(_, document)| document.contains(&query))
+                .filter(|(_, document)| document.contains_all(&terms))
                 .map(|(id, _)| id.to_string())
                 .collect();
         }
@@ -257,12 +264,13 @@ impl IndexState {
         }
 
         // Trigram agreement is necessary but not sufficient -- the trigrams of
-        // a query can all be present in a document in the wrong order -- so the
-        // surviving candidates are still checked for the literal substring.
+        // a term can all be present in a document in the wrong order, and a
+        // term shorter than a trigram contributed none -- so the surviving
+        // candidates are still checked for every literal term.
         candidates
             .into_iter()
             .filter_map(|slot| self.documents[slot as usize].as_ref())
-            .filter(|entry| entry.document.contains(&query))
+            .filter(|entry| entry.document.contains_all(&terms))
             .map(|entry| entry.id.to_string())
             .collect()
     }
@@ -514,6 +522,55 @@ fn normalize(value: &str) -> String {
     value.to_lowercase()
 }
 
+/// Split a query into the terms a clip must all contain.
+///
+/// Words are separated by whitespace and matched independently, in any order,
+/// each as a case-insensitive substring: `nginx error` finds a clip that says
+/// "error in nginx config". Requiring the whole query as one contiguous phrase
+/// meant two remembered words in the wrong order found nothing.
+///
+/// A double-quoted span is kept together as one exact term, so
+/// `"error in nginx"` still asks for that phrase. A quote with no partner is
+/// an ordinary character.
+///
+/// Every clip the old whole-phrase match returned is still returned: a clip
+/// containing the phrase contains each of its words.
+pub(crate) fn search_terms(query: &str) -> Vec<String> {
+    let query = normalize(query);
+    let mut terms: Vec<String> = Vec::new();
+    let mut word = String::new();
+    let mut rest = query.as_str();
+    while let Some(character) = rest.chars().next() {
+        let after = &rest[character.len_utf8()..];
+        if character == '"' {
+            if let Some(close) = after.find('"') {
+                if !word.is_empty() {
+                    terms.push(std::mem::take(&mut word));
+                }
+                let phrase = &after[..close];
+                if !phrase.trim().is_empty() {
+                    terms.push(phrase.to_string());
+                }
+                rest = &after[close + 1..];
+                continue;
+            }
+        }
+        if character.is_whitespace() {
+            if !word.is_empty() {
+                terms.push(std::mem::take(&mut word));
+            }
+        } else {
+            word.push(character);
+        }
+        rest = after;
+    }
+    if !word.is_empty() {
+        terms.push(word);
+    }
+    terms.dedup();
+    terms
+}
+
 /// Drop a preview that the content already contains.
 ///
 /// `text_preview` is a truncated copy of the clip's own text, so for a text
@@ -617,11 +674,21 @@ mod tests {
             "ab",
             "",
             "  ",
+            "history clipboard",
+            "4j7k release",
+            "of 4j7k",
+            "release nothing",
+            "\"clipboard history\"",
+            "\"history clipboard\"",
+            "confirmation \"wilmore office\"",
         ] {
-            let normalized = normalize(query);
+            let terms = search_terms(query);
             let expected: HashSet<String> = corpus
                 .iter()
-                .filter(|(_, text)| normalize(text).contains(&normalized))
+                .filter(|(_, text)| {
+                    let text = normalize(text);
+                    terms.iter().all(|term| text.contains(term))
+                })
                 .map(|(id, _)| (*id).to_string())
                 .collect();
             assert_eq!(
@@ -630,6 +697,76 @@ mod tests {
                 "index and scan disagree for {query:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_query_splits_into_words_and_quoted_phrases() {
+        let terms = |query: &str| search_terms(query);
+        assert_eq!(terms("nginx error"), vec!["nginx", "error"]);
+        assert_eq!(terms("  NGINX\t Error \n"), vec!["nginx", "error"]);
+        assert_eq!(terms("\"error in nginx\""), vec!["error in nginx"]);
+        assert_eq!(
+            terms("config \"error in nginx\" 502"),
+            vec!["config", "error in nginx", "502"]
+        );
+        // A phrase closes the word before it and can sit against the next one.
+        assert_eq!(terms("a\"b c\"d"), vec!["a", "b c", "d"]);
+        // A lone quote is just a character someone is searching for.
+        assert_eq!(terms("say \"hello"), vec!["say", "\"hello"]);
+        assert_eq!(terms("5\" screen"), vec!["5\"", "screen"]);
+        // Nothing to require.
+        assert!(terms("").is_empty());
+        assert!(terms("   ").is_empty());
+        assert!(terms("\"\"").is_empty());
+        assert!(terms("\"  \"").is_empty());
+    }
+
+    /// The reported case: two remembered words, in the wrong order.
+    #[test]
+    fn every_word_must_match_but_in_any_order_and_any_field() {
+        let mut state = IndexState::default();
+        state.insert(
+            "log".to_string(),
+            SearchDocument::new("error in nginx config v2", "", None, None, None),
+        );
+        state.insert(
+            "other".to_string(),
+            SearchDocument::new("nginx reloaded cleanly", "", None, None, None),
+        );
+        state.insert(
+            "noted".to_string(),
+            SearchDocument::new("upstream timed out", "", None, Some("nginx"), None),
+        );
+        state.insert(
+            "shot".to_string(),
+            SearchDocument::new(
+                "",
+                "[Image]",
+                Some("502 Bad Gateway error"),
+                Some("nginx"),
+                None,
+            ),
+        );
+        let found = |query: &str| {
+            let mut ids: Vec<String> = state.matches(query).into_iter().collect();
+            ids.sort();
+            ids
+        };
+
+        assert_eq!(found("nginx error"), vec!["log", "shot"]);
+        assert_eq!(found("error nginx"), vec!["log", "shot"]);
+        assert_eq!(found("nginx"), vec!["log", "noted", "other", "shot"]);
+        // AND, not OR: one matching word is not enough.
+        assert_eq!(found("nginx apache"), Vec::<String>::new());
+        // A word shorter than a trigram still has to match.
+        assert_eq!(found("nginx v2"), vec!["log"]);
+        assert_eq!(found("v2 nginx zz"), Vec::<String>::new());
+        // Words may come from different fields of the same clip.
+        assert_eq!(found("timed nginx"), vec!["noted"]);
+        // Quotes keep the old exact-phrase behaviour.
+        assert_eq!(found("\"error in nginx\""), vec!["log"]);
+        assert_eq!(found("\"nginx error\""), Vec::<String>::new());
+        assert_eq!(found("\"in nginx\" config"), vec!["log"]);
     }
 
     /// Slots are reused after a removal, so a stale posting would make a new

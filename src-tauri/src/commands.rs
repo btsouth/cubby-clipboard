@@ -46,6 +46,7 @@ fn clip_to_list_item(clip: &Clip, preview_only: bool) -> ClipboardItem {
         // Search snippets and highlight boxes are made of the very text
         // being hidden, so they have to go too.
         ocr_match: None,
+        text_match: None,
         ocr_highlights: None,
         image_expired: clip.full_image_expired,
         // The note goes too on a hidden row. It is text the user wrote *about*
@@ -169,6 +170,11 @@ const NOTE_CHAR_LIMIT: usize = 500;
 pub(crate) const IMAGE_EXPIRED_ERROR: &str =
     "This screenshot's full image has expired. Only its recognized text remains.";
 
+/// Returned when an image clip's stored original cannot be found. The row and
+/// its thumbnail are intact, but there is nothing full-size to paste or copy.
+pub(crate) const IMAGE_MISSING_ERROR: &str =
+    "This image's original file is missing. Only its thumbnail remains.";
+
 fn find_case_insensitive(haystack: &str, needle: &str) -> Option<(usize, usize)> {
     let folded_needle = needle.to_lowercase();
     if folded_needle.is_empty() {
@@ -221,12 +227,12 @@ fn head_chars(value: &str, limit: usize) -> (String, bool) {
     (head, true)
 }
 
-fn build_ocr_match(ocr_text: &str, query: &str) -> Option<OcrMatch> {
-    let query = query.trim();
-    let (match_start, match_end) = find_case_insensitive(ocr_text, query)?;
-    let matched = normalize_ocr_whitespace(&ocr_text[match_start..match_end]);
-    let before = normalize_ocr_whitespace(&ocr_text[..match_start]);
-    let after = normalize_ocr_whitespace(&ocr_text[match_end..]);
+/// Lay a match out as a one-line snippet: collapsed whitespace, the match
+/// centred, and each side cropped at a word boundary to fit the row.
+fn snippet_around(before: &str, matched: &str, after: &str) -> OcrMatch {
+    let matched = normalize_ocr_whitespace(matched);
+    let before = normalize_ocr_whitespace(before);
+    let after = normalize_ocr_whitespace(after);
 
     let matched_length = matched.chars().count();
     if matched_length >= OCR_SNIPPET_CHAR_LIMIT {
@@ -234,21 +240,21 @@ fn build_ocr_match(ocr_text: &str, query: &str) -> Option<OcrMatch> {
         if cropped {
             matched.push('…');
         }
-        return Some(OcrMatch {
+        return OcrMatch {
             before: String::new(),
             matched,
             after: String::new(),
-        });
+        };
     }
 
     // Reserve the maximum decoration cost: one separator and one ellipsis on
     // each side. Very long matches remain useful on their own without context.
     if matched_length + 4 >= OCR_SNIPPET_CHAR_LIMIT {
-        return Some(OcrMatch {
+        return OcrMatch {
             before: String::new(),
             matched,
             after: String::new(),
-        });
+        };
     }
 
     let remaining = OCR_SNIPPET_CHAR_LIMIT - matched_length - 4;
@@ -270,11 +276,11 @@ fn build_ocr_match(ocr_text: &str, query: &str) -> Option<OcrMatch> {
         after.push('…');
     }
 
-    Some(OcrMatch {
+    OcrMatch {
         before,
         matched,
         after,
-    })
+    }
 }
 
 fn clip_to_search_item(clip: &Clip, query: &str, preview_only: bool) -> ClipboardItem {
@@ -288,17 +294,137 @@ fn clip_to_search_item(clip: &Clip, query: &str, preview_only: bool) -> Clipboar
     if clip.is_hidden {
         return item;
     }
+    // The whole query first, so an exact phrase is what gets highlighted. A
+    // multi-word query matches word by word, so fall back to the first word
+    // that is actually in the text.
+    let terms = crate::search_index::search_terms(query);
+    let needles = || std::iter::once(query.trim()).chain(terms.iter().map(String::as_str));
     if clip.clip_type == "image" {
         item.ocr_match = clip
             .ocr_text
             .as_deref()
-            .and_then(|text| build_ocr_match(text, query));
+            .and_then(|text| needles().find_map(|needle| build_ocr_match(text, needle)));
+        // Highlights already work word by word.
         item.ocr_highlights = clip
             .ocr_words
             .as_deref()
             .and_then(|words| build_ocr_highlights(words, query));
+    } else {
+        item.text_match = build_text_match(&clip.content, &clip.text_preview, &terms);
     }
     item
+}
+
+/// Text clips larger than this get no match snippet. Finding the match means
+/// case-folding the whole body, and this runs for every row of a results page
+/// on every keystroke.
+const TEXT_MATCH_SCAN_LIMIT_BYTES: usize = 2 * 1024 * 1024;
+
+/// How much text either side of a match is considered for its snippet. Far
+/// more than a snippet shows, so cropping still lands on a word boundary, but
+/// bounded so a hit in a multi-megabyte clip does not copy the whole body.
+const TEXT_MATCH_CONTEXT_BYTES: usize = 16 * OCR_SNIPPET_CHAR_LIMIT;
+
+/// Byte range of the first case-insensitive occurrence of `folded_needle`
+/// (already lowercased) in `haystack`.
+///
+/// One lowercase pass and one substring search, rather than a fold at every
+/// position: this runs over clip bodies, not a line of recognized text.
+/// Lowercasing can change a character's byte length, so the hit is mapped back
+/// onto the original string by walking it once.
+fn find_folded(haystack: &str, folded_needle: &str) -> Option<(usize, usize)> {
+    if folded_needle.is_empty() {
+        return None;
+    }
+    let folded = haystack.to_lowercase();
+    let folded_start = folded.find(folded_needle)?;
+    let folded_end = folded_start + folded_needle.len();
+
+    let mut folded_offset = 0;
+    let mut start = None;
+    for (index, character) in haystack.char_indices() {
+        if start.is_none() && folded_offset >= folded_start {
+            start = Some(index);
+        }
+        if folded_offset >= folded_end {
+            return Some((start?, index));
+        }
+        folded_offset += character.to_lowercase().map(char::len_utf8).sum::<usize>();
+    }
+    start.map(|start| (start, haystack.len()))
+}
+
+/// Largest char boundary at or below `index`.
+fn floor_char_boundary(text: &str, index: usize) -> usize {
+    let mut index = index.min(text.len());
+    while !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+/// Smallest char boundary at or above `index`.
+fn ceil_char_boundary(text: &str, index: usize) -> usize {
+    let mut index = index.min(text.len());
+    while !text.is_char_boundary(index) {
+        index += 1;
+    }
+    index
+}
+
+/// A short "before, match, after" snippet for a text search hit, when the row
+/// would otherwise not show why it matched.
+///
+/// A list row carries only the first 200 characters of a clip. A match at
+/// character 5,000 of a log dump rendered as an unrelated opening line, and
+/// two clips sharing their first lines looked identical. The snippet is built
+/// around the first search term that is in the body but not in that preview.
+/// When every term is already visible in the preview there is nothing to add.
+fn build_text_match(content: &[u8], preview: &str, terms: &[String]) -> Option<OcrMatch> {
+    if terms.is_empty() || content.len() > TEXT_MATCH_SCAN_LIMIT_BYTES {
+        return None;
+    }
+    let folded_preview = preview.to_lowercase();
+    let hidden_terms: Vec<&String> = terms
+        .iter()
+        .filter(|term| !folded_preview.contains(term.as_str()))
+        .collect();
+    if hidden_terms.is_empty() {
+        return None;
+    }
+
+    let text = String::from_utf8_lossy(content);
+    let (match_start, match_end) = hidden_terms
+        .into_iter()
+        .find_map(|term| find_folded(&text, term))?;
+
+    // Only a bounded window around the match is ever copied or normalized.
+    let window_start =
+        floor_char_boundary(&text, match_start.saturating_sub(TEXT_MATCH_CONTEXT_BYTES));
+    let window_end = ceil_char_boundary(&text, match_end.saturating_add(TEXT_MATCH_CONTEXT_BYTES));
+    let mut snippet = snippet_around(
+        &text[window_start..match_start],
+        &text[match_start..match_end],
+        &text[match_end..window_end],
+    );
+    // The window can cut text the cropping below never saw.
+    if window_start > 0 && !snippet.before.starts_with('…') {
+        snippet.before.insert(0, '…');
+    }
+    if window_end < text.len() && !snippet.after.ends_with('…') {
+        snippet.after.push('…');
+    }
+    Some(snippet)
+}
+
+fn build_ocr_match(ocr_text: &str, query: &str) -> Option<OcrMatch> {
+    let query = query.trim();
+    let (match_start, match_end) = find_case_insensitive(ocr_text, query)?;
+    Some(snippet_around(
+        &ocr_text[..match_start],
+        &ocr_text[match_start..match_end],
+        &ocr_text[match_end..],
+    ))
 }
 
 fn decrypt_clip_fields(db: &Database, clip: &mut Clip) -> Result<(), String> {
@@ -563,7 +689,14 @@ pub async fn migrate_encrypted_storage(db: &Database) -> Result<u64, String> {
     for clip in clips {
         let (plaintext, new_image_path, old_image_path) = if clip.clip_type == "image" {
             let (full_image, old_path) = image_bytes_for_encryption_migration(db, &clip).await?;
-            let preview = crate::clipboard::create_image_preview(&full_image)?;
+            // An original over the decode limits keeps its file and gets no
+            // thumbnail. Failing here would abort the whole migration, and
+            // with it startup, over one very large legacy image.
+            let preview = if crate::image_limits::exceeds_decode_limits(&full_image) {
+                Vec::new()
+            } else {
+                crate::clipboard::create_image_preview(&full_image)?
+            };
             let new_path = crate::clipboard::persist_full_image_file(
                 &db.crypto,
                 &db.image_dir,
@@ -713,44 +846,42 @@ pub(crate) async fn load_full_image_content(
         return Err(IMAGE_EXPIRED_ERROR.to_string());
     }
 
-    // 1. Try fetching from file path in DB
-    let file_path: Option<String> =
-        sqlx::query_scalar(r#"SELECT file_path FROM clip_images WHERE clip_uuid = ?"#)
+    // 1. The indexed original. `clip_images.file_path` is an absolute path, so
+    // it is resolved against the current image directory first: a portable
+    // folder that moved keeps its files but not their recorded location.
+    let indexed: Option<(Option<String>, Option<Vec<u8>>)> =
+        sqlx::query_as(r#"SELECT file_path, full_content FROM clip_images WHERE clip_uuid = ?"#)
             .bind(&clip.uuid)
             .fetch_optional(pool)
             .await
             .map_err(|e| e.to_string())?;
 
-    if let Some(path) = file_path {
-        if !path.is_empty() {
-            // If file exists, return it
-            if let Ok(bytes) = crate::clipboard::read_full_image_file(&db.crypto, &path) {
+    if let Some((file_path, full_content)) = indexed {
+        if let Some(path) = file_path.as_deref().filter(|path| !path.is_empty()) {
+            if let Ok(bytes) =
+                crate::image_persist::read_stored_original(&db.crypto, &db.image_dir, path)
+            {
                 return Ok(bytes);
             }
-            // If file missing, try fallbacks below
-            log::warn!("Stored image file is missing; checking database fallbacks");
+            log::warn!("Stored image file is missing; checking the database copy");
         }
-    }
 
-    // 2. Try DB blob (migration not done or failed)
-    let full_content: Option<Vec<u8>> =
-        sqlx::query_scalar(r#"SELECT full_content FROM clip_images WHERE clip_uuid = ?"#)
-            .bind(&clip.uuid)
-            .fetch_optional(pool)
-            .await
-            .map_err(|e| e.to_string())?;
-
-    if let Some(content) = full_content {
-        if !content.is_empty() {
+        // 2. DB blob (file migration not done or failed)
+        if let Some(content) = full_content.filter(|content| !content.is_empty()) {
             return if db.crypto.is_encrypted(&content) {
                 db.crypto.decrypt(&content)
             } else {
                 Ok(content)
             };
         }
+
+        // The clip has an indexed original and it is gone (moved, quarantined,
+        // cleaned up by hand). `clips.content` is only its 320x220 thumbnail,
+        // so refuse rather than paste that as if it were the image.
+        return Err(IMAGE_MISSING_ERROR.to_string());
     }
 
-    // 3. Legacy content in clips table
+    // 3. Rows that predate `clip_images` keep the image itself in `clips`.
     if !clip.content.is_empty() {
         return if db.crypto.is_encrypted(&clip.content) {
             db.crypto.decrypt(&clip.content)
@@ -787,6 +918,7 @@ fn clipboard_contents_for_restore(
     let plain_content = String::from_utf8_lossy(&clip.content).to_string();
     let restoring_image = full_image.is_some();
     let mut contents = if let Some(image) = full_image {
+        crate::image_limits::encoded_dimensions(image)?;
         vec![ClipboardContent::Image(
             RustImageData::from_bytes(image).map_err(|e| e.to_string())?,
         )]
@@ -1234,10 +1366,51 @@ async fn mark_clip_used(pool: &sqlx::SqlitePool, uuid: &str, write_succeeded: bo
         .await;
 }
 
+/// Set while a paste is between its click and its Ctrl+V.
+static PASTE_IN_FLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// One paste at a time.
+///
+/// Restoring a large image takes a few hundred milliseconds (the PNG is
+/// decoded to build `CF_DIB`) and the flyout stays visible for all of it, so a
+/// double click, or a held Enter, started a second paste. Each one queued its
+/// own Ctrl+V and the target received the image twice.
+///
+/// The guard is held from the command until the keystroke has been sent, and
+/// released on drop so an error or a hide that never runs its callback cannot
+/// leave pasting disabled.
+pub(crate) struct PasteInFlight(());
+
+impl PasteInFlight {
+    pub(crate) fn try_begin() -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        PASTE_IN_FLIGHT
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| Self(()))
+    }
+}
+
+impl Drop for PasteInFlight {
+    fn drop(&mut self) {
+        PASTE_IN_FLIGHT.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Tell every window the history order changed.
+///
+/// Using a clip moves it to the top, but the listener swallows Cubby's own
+/// clipboard write, so nothing else announces it. Without this the flyout kept
+/// its old order until the next unrelated copy: open, Enter, and the first row
+/// was no longer the clip on the clipboard.
+fn announce_history_reordered(window: &tauri::WebviewWindow) {
+    let _ = window.emit("clipboard-change", ());
+}
+
 async fn restore_clip(
     id: &str,
     plain_text: bool,
-    should_paste: bool,
+    paste: Option<PasteInFlight>,
     window: &tauri::WebviewWindow,
     db: &Database,
 ) -> Result<(), String> {
@@ -1317,23 +1490,29 @@ async fn restore_clip(
             mark_clip_used(pool, &uuid, final_res.is_ok()).await;
 
             if final_res.is_ok() {
-                let remote_paste_mode = window
-                    .state::<Arc<crate::settings_manager::SettingsManager>>()
-                    .get()
-                    .remote_paste_mode;
                 // Do not emit the decrypted body to the WebView. A former
                 // `clipboard-write` event had no frontend listener (SBS-1042).
 
-                if should_paste {
-                    crate::animate_window_hide(
-                        window,
-                        Some(Box::new(move || {
-                            crate::paste_engine::complete_auto_paste_after_hide(&remote_paste_mode);
-                        })),
-                    );
-                } else {
-                    hide_flyout_after_copy(window);
+                match paste {
+                    Some(in_flight) => {
+                        let remote_paste_mode = window
+                            .state::<Arc<crate::settings_manager::SettingsManager>>()
+                            .get()
+                            .remote_paste_mode;
+                        crate::animate_window_hide(
+                            window,
+                            Some(Box::new(move || {
+                                crate::paste_engine::complete_auto_paste_after_hide(
+                                    &remote_paste_mode,
+                                );
+                                // Held until the keystroke has been sent.
+                                drop(in_flight);
+                            })),
+                        );
+                    }
+                    None => hide_flyout_after_copy(window),
                 }
+                announce_history_reordered(window);
             }
             final_res
         }
@@ -1363,7 +1542,7 @@ async fn load_recognized_text(db: &Database, id: &str) -> Result<String, String>
 
 async fn restore_recognized_text(
     id: &str,
-    should_paste: bool,
+    paste: Option<PasteInFlight>,
     window: &tauri::WebviewWindow,
     db: &Database,
 ) -> Result<(), String> {
@@ -1387,20 +1566,24 @@ async fn restore_recognized_text(
     // Recognized text is already on the OS clipboard. Do not also emit it
     // to the WebView; there is no `clipboard-write` listener (SBS-1042).
 
-    if should_paste {
-        let remote_paste_mode = window
-            .state::<Arc<crate::settings_manager::SettingsManager>>()
-            .get()
-            .remote_paste_mode;
-        crate::animate_window_hide(
-            window,
-            Some(Box::new(move || {
-                crate::paste_engine::complete_auto_paste_after_hide(&remote_paste_mode);
-            })),
-        );
-    } else {
-        hide_flyout_after_copy(window);
+    match paste {
+        Some(in_flight) => {
+            let remote_paste_mode = window
+                .state::<Arc<crate::settings_manager::SettingsManager>>()
+                .get()
+                .remote_paste_mode;
+            crate::animate_window_hide(
+                window,
+                Some(Box::new(move || {
+                    crate::paste_engine::complete_auto_paste_after_hide(&remote_paste_mode);
+                    // Held until the keystroke has been sent.
+                    drop(in_flight);
+                })),
+            );
+        }
+        None => hide_flyout_after_copy(window),
     }
+    announce_history_reordered(window);
     Ok(())
 }
 
@@ -1422,7 +1605,13 @@ pub async fn paste_clip(
     window: tauri::WebviewWindow,
     db: tauri::State<'_, Arc<Database>>,
 ) -> Result<(), String> {
-    restore_clip(&id, plain_text, true, &window, db.inner()).await
+    // A second click while the first paste is still on its way is not an
+    // error and not another paste.
+    let Some(in_flight) = PasteInFlight::try_begin() else {
+        log::info!("PASTE: ignoring a repeat paste while one is in flight");
+        return Ok(());
+    };
+    restore_clip(&id, plain_text, Some(in_flight), &window, db.inner()).await
 }
 
 #[tauri::command]
@@ -1432,7 +1621,7 @@ pub async fn copy_clip(
     window: tauri::WebviewWindow,
     db: tauri::State<'_, Arc<Database>>,
 ) -> Result<(), String> {
-    restore_clip(&id, plain_text, false, &window, db.inner()).await
+    restore_clip(&id, plain_text, None, &window, db.inner()).await
 }
 
 #[tauri::command]
@@ -1441,7 +1630,11 @@ pub async fn paste_ocr_text(
     window: tauri::WebviewWindow,
     db: tauri::State<'_, Arc<Database>>,
 ) -> Result<(), String> {
-    restore_recognized_text(&id, true, &window, db.inner()).await
+    let Some(in_flight) = PasteInFlight::try_begin() else {
+        log::info!("PASTE: ignoring a repeat paste while one is in flight");
+        return Ok(());
+    };
+    restore_recognized_text(&id, Some(in_flight), &window, db.inner()).await
 }
 
 #[tauri::command]
@@ -1450,7 +1643,7 @@ pub async fn copy_ocr_text(
     window: tauri::WebviewWindow,
     db: tauri::State<'_, Arc<Database>>,
 ) -> Result<(), String> {
-    restore_recognized_text(&id, false, &window, db.inner()).await
+    restore_recognized_text(&id, None, &window, db.inner()).await
 }
 
 #[tauri::command]
@@ -1493,6 +1686,9 @@ async fn delete_clip_in_database(db: &Database, id: &str, hard_delete: bool) -> 
     }
     crate::clipboard::reset_capture_dedup();
     db.search_index.remove(id);
+    // The clip is still in the rolling backup until that is replaced, and a
+    // deleted password must not come back through corruption recovery.
+    db.purge_rolling_backup().await;
     Ok(())
 }
 
@@ -2278,13 +2474,16 @@ async fn clear_clips_in_pool(
     pool: &SqlitePool,
     preserve_pinned: bool,
 ) -> Result<(u64, Vec<String>), String> {
+    // "Clear unpinned" keeps what the user deliberately kept: pinned clips and
+    // clips filed in a folder. Filing a clip is the only "keep this" gesture the
+    // flyout's Move to folder offers, so wiping folders here lost curated clips.
     let clip_filter = if preserve_pinned {
-        "is_pinned = 0 OR is_deleted = 1"
+        "(is_pinned = 0 AND folder_id IS NULL) OR is_deleted = 1"
     } else {
         "1 = 1"
     };
     let image_filter = if preserve_pinned {
-        "clip_uuid NOT IN (SELECT uuid FROM clips WHERE is_pinned = 1 AND is_deleted = 0)"
+        "clip_uuid NOT IN (SELECT uuid FROM clips WHERE (is_pinned = 1 OR folder_id IS NOT NULL) AND is_deleted = 0)"
     } else {
         "1 = 1"
     };
@@ -2511,6 +2710,15 @@ macro_rules! bind_all {
 /// Enforce retention: sweep clips past the keep-for window (and any item-count
 /// overflow), plus anything the user soft-deleted.
 ///
+/// Pinned clips and clips filed in a folder are never aged out or counted
+/// against the item cap. Only an explicit soft-delete removes an unpinned
+/// foldered clip.
+///
+/// A clip's age is the later of `created_at` (capture or last use) and
+/// `last_accessed` (which an import resets to the import time), so restored
+/// history gets a full keep-for window on the destination instead of being
+/// swept by the first capture after the import.
+///
 /// SOU-244: an image clip that has recognized OCR text is *preserved* rather
 /// than deleted when it ages out. Its full-resolution blob (the disk-heavy
 /// `clip_images` row + `.cubby` file) is dropped, but the `clips` row keeps its
@@ -2529,22 +2737,21 @@ pub(crate) async fn enforce_retention_in_pool(
     // Images aged out by the keep-for window / overflow cap that still carry
     // OCR text. These are preserved (blob dropped, row + thumbnail + text kept),
     // not deleted. `full_image_expired = 0` keeps already-preserved clips out of
-    // this set so they're processed at most once. Age uses last_accessed so a
-    // just-imported live original is not swept by the dest keep-for window
-    // while created_at (the visible history date) stays the source date.
+    // this set so they're processed at most once.
     let preserve_query = r#"
         SELECT uuid FROM clips
         WHERE is_pinned = 0
+          AND folder_id IS NULL
           AND is_deleted = 0
           AND clip_type = 'image'
           AND full_image_expired = 0
           AND ocr_status = 'completed'
           AND ocr_text IS NOT NULL
           AND (
-              (? > 0 AND last_accessed < datetime('now', '-' || ? || ' days'))
+              (? > 0 AND MAX(created_at, COALESCE(last_accessed, created_at)) < datetime('now', '-' || ? || ' days'))
               OR (? > 0 AND uuid IN (
                   SELECT uuid FROM clips
-                  WHERE is_deleted = 0 AND is_pinned = 0
+                  WHERE is_deleted = 0 AND is_pinned = 0 AND folder_id IS NULL
                   ORDER BY created_at DESC
                   LIMIT -1 OFFSET ?
               ))
@@ -2559,11 +2766,11 @@ pub(crate) async fn enforce_retention_in_pool(
         SELECT uuid FROM clips
         WHERE is_pinned = 0 AND (
             is_deleted = 1
-            OR (full_image_expired = 0 AND (
-                (? > 0 AND CASE WHEN clip_type = 'image' THEN last_accessed ELSE created_at END < datetime('now', '-' || ? || ' days'))
+            OR (folder_id IS NULL AND full_image_expired = 0 AND (
+                (? > 0 AND MAX(created_at, COALESCE(last_accessed, created_at)) < datetime('now', '-' || ? || ' days'))
                 OR (? > 0 AND uuid IN (
                     SELECT uuid FROM clips
-                    WHERE is_deleted = 0 AND is_pinned = 0
+                    WHERE is_deleted = 0 AND is_pinned = 0 AND folder_id IS NULL
                     ORDER BY created_at DESC
                     LIMIT -1 OFFSET ?
                 ))
@@ -2677,22 +2884,28 @@ fn bind_retention<'q, O>(
 
 #[tauri::command]
 pub async fn clear_unpinned_clips(db: tauri::State<'_, Arc<Database>>) -> Result<u64, String> {
-    let (deleted, image_paths) = clear_clips_in_pool(&db.pool, true).await?;
-    remove_clip_image_files(&db.image_dir, image_paths);
-    crate::clipboard::reset_capture_dedup();
-    if deleted > 0 {
-        db.search_index.invalidate();
-    }
-    Ok(deleted)
+    clear_history_in_database(db.inner(), true).await
 }
 
 #[tauri::command]
 pub async fn clear_all_clips(db: tauri::State<'_, Arc<Database>>) -> Result<(), String> {
-    let (_, image_paths) = clear_clips_in_pool(&db.pool, false).await?;
+    clear_history_in_database(db.inner(), false).await?;
+    Ok(())
+}
+
+/// Clear history and everything that still remembers it: the image originals,
+/// the capture dedup state, the search index and the rolling backup. Without
+/// the last one the cleared clips stayed on disk in `cubby.db.bak` and came
+/// back if the history file was ever restored from it.
+async fn clear_history_in_database(db: &Database, preserve_kept: bool) -> Result<u64, String> {
+    let (deleted, image_paths) = clear_clips_in_pool(&db.pool, preserve_kept).await?;
     remove_clip_image_files(&db.image_dir, image_paths);
     crate::clipboard::reset_capture_dedup();
-    db.search_index.invalidate();
-    Ok(())
+    if deleted > 0 || !preserve_kept {
+        db.search_index.invalidate();
+    }
+    db.purge_rolling_backup().await;
+    Ok(deleted)
 }
 
 #[tauri::command]
@@ -2871,6 +3084,10 @@ pub struct ClipDetails {
     /// Retention dropped the full image (SOU-244), so `content` is the surviving
     /// thumbnail rather than the original.
     pub image_expired: bool,
+    /// The original file could not be found, so `content` is the thumbnail.
+    /// `image_expired` is set as well so the pane disables full-image actions;
+    /// this says why.
+    pub image_missing: bool,
     /// Word boxes for selecting text straight off the preview. None for text
     /// clips, and for images captured before word layouts were recorded — those
     /// still offer the whole recognized block via `ocr_text`.
@@ -2970,17 +3187,33 @@ async fn get_clip_details_in_database(db: &Database, id: &str) -> Result<ClipDet
     let mut clip = clip.ok_or_else(|| format!("Clip {} not found", id))?;
     decrypt_clip_fields(db, &mut clip)?;
 
-    let image_expired = clip.full_image_expired;
-    let content = if clip.clip_type == "image" && !image_expired {
+    let mut image_expired = clip.full_image_expired;
+    let mut image_missing = false;
+    let full_image = if clip.clip_type == "image" && !image_expired {
         // Bind the loaded blob first. Passing the load call straight as an
         // argument would hold `&mut clip` across `&clip.clip_type` in the same
         // call, which does not borrow-check. The branch already knows the type.
-        let full = load_full_image_content(db, &mut clip).await?;
-        crate::clip_list::details_item_content("image", &full)
+        match load_full_image_content(db, &mut clip).await {
+            Ok(full) => Some(full),
+            // The original is gone but the row is fine. Failing the whole
+            // call would also hide the recognized text and the note, so show
+            // the thumbnail and say the original is unavailable, the same way
+            // an expired image is shown.
+            Err(error) if error == IMAGE_MISSING_ERROR => {
+                image_expired = true;
+                image_missing = true;
+                None
+            }
+            Err(error) => return Err(error),
+        }
     } else {
-        // Text, or an image whose full blob was dropped by retention: the
-        // surviving bytes (thumbnail for the latter) are what the pane shows.
-        crate::clip_list::details_item_content(&clip.clip_type, &clip.content)
+        None
+    };
+    let content = match full_image {
+        Some(full) => crate::clip_list::details_item_content("image", &full),
+        // Text, or an image whose full blob is gone: the surviving bytes
+        // (thumbnail for the latter) are what the pane shows.
+        None => crate::clip_list::details_item_content(&clip.clip_type, &clip.content),
     };
 
     let ocr_layout = clip
@@ -2993,6 +3226,7 @@ async fn get_clip_details_in_database(db: &Database, id: &str) -> Result<ClipDet
         content,
         ocr_text: clip.ocr_text.filter(|text| !text.trim().is_empty()),
         image_expired,
+        image_missing,
         ocr_layout,
         notes: clip.notes.filter(|text| !text.trim().is_empty()),
     })
@@ -3224,15 +3458,18 @@ pub async fn import_from_ditto(
 #[cfg(test)]
 mod tests {
     use super::{
-        build_ocr_highlights, build_ocr_match, clear_clips_in_pool, clipboard_contents_for_restore,
-        delete_folder_in_pool, directory_size_bytes, enforce_retention_in_pool, excluded_log_dir,
-        get_bulk_copy_text_in_database, get_clip_details_in_database, get_clips_in_database,
-        get_clips_request_log, history_disk_bytes, load_recognized_text, mark_clip_used,
+        build_ocr_highlights, build_ocr_match, build_text_match, clear_clips_in_pool,
+        clear_history_in_database, clipboard_contents_for_restore, decrypt_clip_fields,
+        delete_clip_in_database, delete_folder_in_pool, directory_size_bytes,
+        enforce_retention_in_pool, excluded_log_dir, find_folded, get_bulk_copy_text_in_database,
+        get_clip_details_in_database, get_clips_in_database, get_clips_request_log,
+        history_disk_bytes, load_full_image_content, load_recognized_text, mark_clip_used,
         migrate_clip_format_model, migrate_encrypted_storage, ocr_text_layout,
         remove_clip_image_files, remove_duplicate_clips_in_database, restore_hash_material,
         search_clips_in_database, set_clip_notes_in_database, set_clip_ocr_text_in_database,
         source_app_filter_log_state, toggle_clip_hidden_in_pool, toggle_clip_pin_in_pool,
-        update_clip_text_in_database, ClipboardContent, NOTE_CHAR_LIMIT, OCR_SNIPPET_CHAR_LIMIT,
+        update_clip_text_in_database, ClipboardContent, PasteInFlight, IMAGE_MISSING_ERROR,
+        NOTE_CHAR_LIMIT, OCR_SNIPPET_CHAR_LIMIT, TEXT_MATCH_SCAN_LIMIT_BYTES,
     };
     use crate::clipboard::CapturedFormat;
     use crate::database::Database;
@@ -3256,6 +3493,7 @@ mod tests {
             crypto: Arc::new(crate::crypto::CryptoManager::ephemeral()),
             image_dir: std::env::temp_dir().join(format!("cubby-test-{}", uuid::Uuid::new_v4())),
             search_index: Arc::new(crate::search_index::SearchIndex::default()),
+            db_path: None,
         };
         database.migrate().await.expect("migration should succeed");
         database
@@ -5385,6 +5623,202 @@ mod tests {
         assert_eq!(persisted_search_tables, 0);
     }
 
+    fn terms(query: &str) -> Vec<String> {
+        crate::search_index::search_terms(query)
+    }
+
+    /// The reported case: the hit is thousands of characters into a log dump
+    /// and the row showed only its unrelated first line.
+    #[test]
+    fn a_text_match_beyond_the_preview_gets_a_snippet() {
+        let mut body = "2026-05-01 service started normally\n".repeat(200);
+        body.push_str("2026-05-01 upstream TIMED OUT while reading response header\n");
+        body.push_str(&"2026-05-01 service stopped normally\n".repeat(200));
+        let preview: String = body.chars().take(200).collect();
+
+        let matched = build_text_match(body.as_bytes(), &preview, &terms("timed out"))
+            .expect("a hit outside the preview should produce a snippet");
+
+        assert_eq!(matched.matched, "TIMED", "the original casing is kept");
+        assert!(matched.before.starts_with('…'));
+        assert!(matched.before.ends_with("upstream "));
+        assert!(matched.after.starts_with(" OUT while reading"));
+        assert!(matched.after.ends_with('…'));
+        assert!(
+            format!("{}{}{}", matched.before, matched.matched, matched.after)
+                .chars()
+                .count()
+                <= OCR_SNIPPET_CHAR_LIMIT + 2,
+            "the snippet stays one short line"
+        );
+    }
+
+    /// When the row's own preview already shows every search word there is
+    /// nothing to add.
+    #[test]
+    fn a_text_match_already_visible_in_the_preview_gets_no_snippet() {
+        let body = "Deploy checklist: restart nginx, then verify the upstream";
+        assert_eq!(
+            build_text_match(body.as_bytes(), body, &terms("NGINX checklist")),
+            None
+        );
+        assert_eq!(build_text_match(body.as_bytes(), body, &terms("")), None);
+    }
+
+    /// With several words, the snippet is for the one the preview does not
+    /// show, even when an earlier word is visible.
+    #[test]
+    fn the_snippet_is_built_around_the_word_the_preview_does_not_show() {
+        let mut body = "nginx notes for the staging cluster. ".to_string();
+        body.push_str(&"filler sentence about nothing. ".repeat(40));
+        body.push_str("The certificate renewal failed on port 8443 last night.");
+        let preview: String = body.chars().take(200).collect();
+
+        let matched = build_text_match(body.as_bytes(), &preview, &terms("nginx 8443"))
+            .expect("8443 is not in the preview");
+        assert_eq!(matched.matched, "8443");
+        assert!(matched.before.ends_with("on port "));
+        assert_eq!(matched.after, " last night.");
+    }
+
+    /// A word that matched only the note (or nothing in the body) leaves the
+    /// row as it was, and a very large clip is not scanned at all.
+    #[test]
+    fn no_snippet_when_the_body_does_not_hold_the_word_or_is_too_large() {
+        let body = "plain body text";
+        assert_eq!(
+            build_text_match(body.as_bytes(), "plain body", &terms("elsewhere")),
+            None
+        );
+
+        let mut huge = "x".repeat(TEXT_MATCH_SCAN_LIMIT_BYTES);
+        huge.push_str(" needle");
+        assert_eq!(
+            build_text_match(huge.as_bytes(), "xxxx", &terms("needle")),
+            None
+        );
+    }
+
+    /// Lowercasing changes byte lengths for some characters, and the match has
+    /// to come back as a range of the original text on char boundaries.
+    #[test]
+    fn folded_search_maps_back_onto_the_original_text() {
+        assert_eq!(find_folded("Hello World", "world"), Some((6, 11)));
+        assert_eq!(
+            find_folded("ÀÉÎ straße CAFÉ au lait", "café"),
+            Some((15, 20))
+        );
+        // U+0130 lowercases to two code points, so offsets after it shift.
+        let text = "İİİ Target here";
+        let (start, end) = find_folded(text, "target").expect("should be found");
+        assert_eq!(&text[start..end], "Target");
+        assert_eq!(find_folded("日本語のテキスト", "テキスト"), Some((12, 24)));
+        assert_eq!(find_folded("ends with needle", "needle"), Some((10, 16)));
+        assert_eq!(find_folded("nothing here", "absent"), None);
+        assert_eq!(find_folded("anything", ""), None);
+    }
+
+    /// A multi-megabyte clip must not be copied wholesale for one snippet:
+    /// only a window around the match is used, and it never splits a
+    /// character.
+    #[test]
+    fn a_snippet_window_never_splits_a_multibyte_character() {
+        let mut body = "日本語".repeat(4000);
+        body.push_str(" marker ");
+        body.push_str(&"テキスト".repeat(4000));
+        let matched = build_text_match(body.as_bytes(), "日本語", &terms("marker"))
+            .expect("the marker is deep in the body");
+        assert_eq!(matched.matched, "marker");
+        assert!(matched.before.starts_with('…') && matched.after.ends_with('…'));
+    }
+
+    #[tokio::test]
+    async fn search_finds_words_in_any_order_and_explains_a_deep_text_hit() {
+        let database = test_database().await;
+        let mut log = "service started normally. ".repeat(60);
+        log.push_str("then an error surfaced in the nginx config on line 12.");
+        let preview: String = log.chars().take(200).collect();
+        insert_search_clip(
+            &database,
+            SearchFixture {
+                preview: &preview,
+                ..SearchFixture::text("log", &log, "2026-05-03 09:00:00")
+            },
+        )
+        .await;
+        insert_search_clip(
+            &database,
+            SearchFixture::text("other", "nginx reloaded cleanly", "2026-05-02 09:00:00"),
+        )
+        .await;
+        insert_search_clip(
+            &database,
+            SearchFixture {
+                id: "shot",
+                clip_type: "image",
+                content: "",
+                preview: "Screenshot",
+                ocr: Some("nginx returned a 502 error to the browser"),
+                folder_id: None,
+                pinned: false,
+                created_at: "2026-05-01 09:00:00",
+                source_app: None,
+            },
+        )
+        .await;
+
+        let search = |query: &str| {
+            let query = query.to_string();
+            let database = &database;
+            async move {
+                search_clips_in_database(query, None, 10, 0, None, None, None, None, None, database)
+                    .await
+                    .unwrap()
+            }
+        };
+
+        // "nginx error" as one phrase is in none of these clips.
+        let hits = search("nginx error").await;
+        let ids: Vec<&str> = hits.iter().map(|item| item.id.as_str()).collect();
+        assert_eq!(ids, vec!["log", "shot"]);
+
+        let log_hit = &hits[0];
+        let snippet = log_hit
+            .text_match
+            .as_ref()
+            .expect("the deep hit should say where it matched");
+        assert_eq!(snippet.matched, "nginx");
+        assert!(snippet.before.ends_with("in the "));
+        assert!(log_hit.ocr_match.is_none());
+
+        let shot_hit = &hits[1];
+        assert!(shot_hit.text_match.is_none());
+        assert_eq!(
+            shot_hit
+                .ocr_match
+                .as_ref()
+                .map(|found| found.matched.as_str()),
+            Some("nginx"),
+            "an image hit falls back to the first word its text contains"
+        );
+
+        // A hit the preview already shows needs no snippet.
+        let visible = search("reloaded").await;
+        assert_eq!(visible.len(), 1);
+        assert!(visible[0].text_match.is_none());
+
+        // Hidden rows never carry a snippet of what they hide.
+        assert!(toggle_clip_hidden_in_pool(&database.pool, "log")
+            .await
+            .expect("toggle should hide"));
+        let hidden = search("nginx error").await;
+        let hidden_log = hidden
+            .iter()
+            .find(|item| item.id == "log")
+            .expect("a hidden clip is still listed");
+        assert!(hidden_log.text_match.is_none());
+    }
+
     #[test]
     fn ocr_match_centers_and_highlights_the_query() {
         let ocr_text = "The application could not start because the Windows clipboard history service is unavailable. Restart the computer and try again.";
@@ -5867,14 +6301,18 @@ mod tests {
             sqlx::query(
                 r#"
                 INSERT INTO clips
-                    (uuid, clip_type, content, text_preview, content_hash, is_pinned, created_at)
-                VALUES (?, 'text', x'31', ?, ?, ?, datetime('now', '-' || ? || ' days'))
+                    (uuid, clip_type, content, text_preview, content_hash, is_pinned,
+                     created_at, last_accessed)
+                VALUES (?, 'text', x'31', ?, ?, ?,
+                        datetime('now', '-' || ? || ' days'),
+                        datetime('now', '-' || ? || ' days'))
                 "#,
             )
             .bind(uuid)
             .bind(uuid)
             .bind(format!("hash-{uuid}"))
             .bind(pinned)
+            .bind(age_days)
             .bind(age_days)
             .execute(&database.pool)
             .await
@@ -5891,6 +6329,520 @@ mod tests {
             .await
             .expect("remaining clips should load");
         assert_eq!(remaining, vec!["pinned", "recent-2", "recent-3"]);
+    }
+
+    /// Insert a text clip whose capture date and keep-for clock are both
+    /// `age_days` old, optionally filed in a folder.
+    async fn insert_aged_text(
+        database: &Database,
+        uuid: &str,
+        age_days: i64,
+        folder_id: Option<i64>,
+        is_deleted: i64,
+    ) {
+        sqlx::query(
+            r#"
+            INSERT INTO clips
+                (uuid, clip_type, content, text_preview, content_hash, folder_id, is_deleted,
+                 created_at, last_accessed)
+            VALUES (?, 'text', x'31', ?, ?, ?, ?,
+                    datetime('now', '-' || ? || ' days'),
+                    datetime('now', '-' || ? || ' days'))
+            "#,
+        )
+        .bind(uuid)
+        .bind(uuid)
+        .bind(format!("hash-{uuid}"))
+        .bind(folder_id)
+        .bind(is_deleted)
+        .bind(age_days)
+        .bind(age_days)
+        .execute(&database.pool)
+        .await
+        .expect("fixture should insert");
+    }
+
+    async fn insert_folder(database: &Database, name: &str) -> i64 {
+        sqlx::query("INSERT INTO folders (name) VALUES (?)")
+            .bind(name)
+            .execute(&database.pool)
+            .await
+            .expect("folder should insert")
+            .last_insert_rowid()
+    }
+
+    /// Filing a clip in a folder is a "keep this" gesture. The keep-for window
+    /// must not age it out, however old it is.
+    #[tokio::test]
+    async fn retention_never_ages_out_a_clip_filed_in_a_folder() {
+        let database = test_database().await;
+        let folder_id = insert_folder(&database, "Client X").await;
+        insert_aged_text(&database, "filed-old", 400, Some(folder_id), 0).await;
+        insert_aged_text(&database, "loose-old", 400, None, 0).await;
+        insert_aged_image(&database, "loose-old-image", 400, 0, "pending", None).await;
+        insert_aged_image(&database, "filed-old-image", 400, 0, "pending", None).await;
+        insert_aged_image(
+            &database,
+            "filed-old-ocr",
+            400,
+            0,
+            "completed",
+            Some("CUB1:text"),
+        )
+        .await;
+        sqlx::query(
+            "UPDATE clips SET folder_id = ? WHERE uuid IN ('filed-old-image', 'filed-old-ocr')",
+        )
+        .bind(folder_id)
+        .execute(&database.pool)
+        .await
+        .expect("images should move into the folder");
+
+        let (deleted, image_paths) = enforce_retention_in_pool(&database.pool, 0, 30)
+            .await
+            .expect("retention should succeed");
+
+        assert_eq!(deleted, 2, "only the two loose clips age out");
+        assert_eq!(
+            clip_uuids(&database).await,
+            vec!["filed-old", "filed-old-image", "filed-old-ocr"]
+        );
+        assert_eq!(
+            image_paths,
+            vec!["C:/images/loose-old-image.cubby".to_string()],
+            "a foldered image keeps its original on disk"
+        );
+        let expired: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM clips WHERE full_image_expired = 1")
+                .fetch_one(&database.pool)
+                .await
+                .expect("expired count should load");
+        assert_eq!(
+            expired, 0,
+            "a foldered image with recognized text keeps its full original too"
+        );
+        let originals: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM clip_images")
+            .fetch_one(&database.pool)
+            .await
+            .expect("original count should load");
+        assert_eq!(originals, 2);
+    }
+
+    /// Foldered clips are neither removed by the item cap nor counted against
+    /// it, the same as pinned clips.
+    #[tokio::test]
+    async fn the_item_cap_skips_and_does_not_count_foldered_clips() {
+        let database = test_database().await;
+        let folder_id = insert_folder(&database, "Reference").await;
+        insert_aged_text(&database, "filed-oldest", 9, Some(folder_id), 0).await;
+        insert_aged_text(&database, "filed-newest", 0, Some(folder_id), 0).await;
+        insert_aged_text(&database, "loose-3", 3, None, 0).await;
+        insert_aged_text(&database, "loose-2", 2, None, 0).await;
+        insert_aged_text(&database, "loose-1", 1, None, 0).await;
+
+        let (deleted, _) = enforce_retention_in_pool(&database.pool, 2, 0)
+            .await
+            .expect("retention should succeed");
+
+        assert_eq!(deleted, 1, "only the oldest loose clip is over the cap");
+        assert_eq!(
+            clip_uuids(&database).await,
+            vec!["filed-newest", "filed-oldest", "loose-1", "loose-2"]
+        );
+    }
+
+    /// The folder exemption is for live clips. One the user deleted is still
+    /// purged, the same as any other unpinned soft delete.
+    #[tokio::test]
+    async fn retention_still_purges_a_soft_deleted_foldered_clip() {
+        let database = test_database().await;
+        let folder_id = insert_folder(&database, "Reference").await;
+        insert_aged_text(&database, "filed-deleted", 1, Some(folder_id), 1).await;
+        insert_aged_text(&database, "filed-live", 1, Some(folder_id), 0).await;
+
+        let (deleted, _) = enforce_retention_in_pool(&database.pool, 0, 30)
+            .await
+            .expect("retention should succeed");
+
+        assert_eq!(deleted, 1);
+        assert_eq!(clip_uuids(&database).await, vec!["filed-live"]);
+    }
+
+    /// "Clear unpinned" keeps pinned clips and clips filed in a folder, along
+    /// with their image originals and stored formats.
+    #[tokio::test]
+    async fn clear_unpinned_keeps_clips_filed_in_a_folder() {
+        let database = test_database().await;
+        let folder_id = insert_folder(&database, "Client X").await;
+        insert_aged_image(&database, "filed-image", 5, 0, "pending", None).await;
+        insert_aged_image(&database, "loose-image", 5, 0, "pending", None).await;
+        insert_aged_image(&database, "pinned-image", 5, 1, "pending", None).await;
+        insert_aged_text(&database, "filed-text", 5, Some(folder_id), 0).await;
+        insert_aged_text(&database, "filed-deleted", 5, Some(folder_id), 1).await;
+        insert_aged_text(&database, "loose-text", 5, None, 0).await;
+        sqlx::query("UPDATE clips SET folder_id = ? WHERE uuid = 'filed-image'")
+            .bind(folder_id)
+            .execute(&database.pool)
+            .await
+            .expect("image should move into the folder");
+
+        let (deleted, image_paths) = clear_clips_in_pool(&database.pool, true)
+            .await
+            .expect("clear should succeed");
+
+        assert_eq!(deleted, 3);
+        assert_eq!(
+            image_paths,
+            vec!["C:/images/loose-image.cubby".to_string()],
+            "only the loose image's original is unlinked"
+        );
+        assert_eq!(
+            clip_uuids(&database).await,
+            vec!["filed-image", "filed-text", "pinned-image"]
+        );
+        let originals: Vec<String> =
+            sqlx::query_scalar("SELECT clip_uuid FROM clip_images ORDER BY clip_uuid")
+                .fetch_all(&database.pool)
+                .await
+                .expect("originals should load");
+        assert_eq!(originals, vec!["filed-image", "pinned-image"]);
+    }
+
+    /// An image clip the way capture stores it: the encrypted thumbnail in
+    /// `clips.content`, the encrypted original as `{uuid}.cubby`, and its
+    /// absolute path in `clip_images.file_path`. Returns that path.
+    async fn insert_image_with_original(
+        database: &Database,
+        uuid: &str,
+        thumbnail: &[u8],
+        original: &[u8],
+    ) -> String {
+        sqlx::query(
+            r#"
+            INSERT INTO clips (uuid, clip_type, content, text_preview, content_hash, ocr_status)
+            VALUES (?, 'image', ?, ?, ?, 'pending')
+            "#,
+        )
+        .bind(uuid)
+        .bind(database.crypto.encrypt(thumbnail).unwrap())
+        .bind(database.crypto.encrypt_text("[Image]").unwrap())
+        .bind(format!("hash-{uuid}"))
+        .execute(&database.pool)
+        .await
+        .expect("image clip should insert");
+        let path = crate::clipboard::persist_full_image_file(
+            &database.crypto,
+            &database.image_dir,
+            uuid,
+            original,
+        )
+        .expect("original should persist");
+        sqlx::query(
+            r#"
+            INSERT INTO clip_images
+                (clip_uuid, full_content, file_path, file_size, storage_kind, mime_type)
+            VALUES (?, x'', ?, ?, 'file', 'image/png')
+            "#,
+        )
+        .bind(uuid)
+        .bind(&path)
+        .bind(original.len() as i64)
+        .execute(&database.pool)
+        .await
+        .expect("original should be indexed");
+        path
+    }
+
+    async fn loaded_image(database: &Database, uuid: &str) -> Result<Vec<u8>, String> {
+        let mut clip: Clip = sqlx::query_as("SELECT * FROM clips WHERE uuid = ?")
+            .bind(uuid)
+            .fetch_one(&database.pool)
+            .await
+            .expect("clip should load");
+        decrypt_clip_fields(database, &mut clip)?;
+        load_full_image_content(database, &mut clip).await
+    }
+
+    /// Paste and Copy decrypt `clips.content` (the 320x220 thumbnail) before
+    /// loading the original. With the original gone the loader used to fall
+    /// through to that thumbnail and put it on the clipboard as the image.
+    #[tokio::test]
+    async fn a_missing_original_is_refused_instead_of_pasting_the_thumbnail() {
+        let database = test_database().await;
+        let path =
+            insert_image_with_original(&database, "shot", b"tiny thumbnail", b"full original")
+                .await;
+        assert_eq!(
+            loaded_image(&database, "shot").await.as_deref(),
+            Ok(b"full original".as_slice())
+        );
+
+        std::fs::remove_file(&path).expect("original should be removable");
+
+        assert_eq!(
+            loaded_image(&database, "shot").await,
+            Err(IMAGE_MISSING_ERROR.to_string()),
+            "the thumbnail must never stand in for a missing original"
+        );
+        let _ = std::fs::remove_dir_all(&database.image_dir);
+    }
+
+    /// A row from before `clip_images` existed keeps the image itself in
+    /// `clips.content`. That is still returned: there is no thumbnail to confuse
+    /// it with.
+    #[tokio::test]
+    async fn an_image_without_an_indexed_original_still_loads_from_its_row() {
+        let database = test_database().await;
+        sqlx::query(
+            r#"
+            INSERT INTO clips (uuid, clip_type, content, text_preview, content_hash)
+            VALUES ('legacy', 'image', ?, ?, 'hash-legacy')
+            "#,
+        )
+        .bind(database.crypto.encrypt(b"legacy full image").unwrap())
+        .bind(database.crypto.encrypt_text("[Image]").unwrap())
+        .execute(&database.pool)
+        .await
+        .expect("legacy image should insert");
+
+        assert_eq!(
+            loaded_image(&database, "legacy").await.as_deref(),
+            Ok(b"legacy full image".as_slice())
+        );
+    }
+
+    /// Portable mode: the data folder moves (another drive letter, a renamed
+    /// folder) and every `clip_images.file_path` still names the old location.
+    /// Paste has to find the original where it is now, and deleting the clip
+    /// has to remove it from there.
+    #[tokio::test]
+    async fn an_original_is_found_and_deleted_after_the_data_folder_moves() {
+        let mut database = test_database().await;
+        let old_dir = database.image_dir.clone();
+        let stored_path =
+            insert_image_with_original(&database, "shot", b"tiny thumbnail", b"full original")
+                .await;
+
+        let moved_root = std::env::temp_dir().join(format!("cubby-moved-{}", uuid::Uuid::new_v4()));
+        let moved_dir = moved_root.join("images");
+        std::fs::create_dir_all(&moved_root).unwrap();
+        std::fs::rename(&old_dir, &moved_dir).expect("image directory should move");
+        database.image_dir = moved_dir.clone();
+        assert!(
+            !std::path::Path::new(&stored_path).exists(),
+            "the recorded path must be stale for this test to mean anything"
+        );
+
+        assert_eq!(
+            loaded_image(&database, "shot").await.as_deref(),
+            Ok(b"full original".as_slice()),
+            "the original is still in the image directory, just not at the recorded path"
+        );
+
+        delete_clip_in_database(&database, "shot", true)
+            .await
+            .expect("delete should succeed");
+        assert!(
+            !moved_dir.join("shot.cubby").exists(),
+            "deleting the clip must not leave its encrypted original on disk"
+        );
+        let _ = std::fs::remove_dir_all(moved_root);
+    }
+
+    /// The preview pane still gets the recognized text and the note when the
+    /// original is gone. It shows the thumbnail and is told why.
+    #[tokio::test]
+    async fn clip_details_fall_back_to_the_thumbnail_and_flag_a_missing_original() {
+        let database = test_database().await;
+        let path =
+            insert_image_with_original(&database, "shot", b"tiny thumbnail", b"full original")
+                .await;
+        sqlx::query("UPDATE clips SET ocr_text = ?, notes = ? WHERE uuid = 'shot'")
+            .bind(database.crypto.encrypt_text("recognized words").unwrap())
+            .bind(database.crypto.encrypt_text("my note").unwrap())
+            .execute(&database.pool)
+            .await
+            .unwrap();
+
+        let intact = get_clip_details_in_database(&database, "shot")
+            .await
+            .expect("details should load");
+        assert_eq!(intact.content, BASE64.encode(b"full original"));
+        assert!(!intact.image_expired && !intact.image_missing);
+
+        std::fs::remove_file(&path).unwrap();
+        let missing = get_clip_details_in_database(&database, "shot")
+            .await
+            .expect("a missing original must not fail the whole details call");
+        assert_eq!(missing.content, BASE64.encode(b"tiny thumbnail"));
+        assert!(missing.image_missing);
+        assert!(
+            missing.image_expired,
+            "full-image actions are disabled the same way as for an expired image"
+        );
+        assert_eq!(missing.ocr_text.as_deref(), Some("recognized words"));
+        assert_eq!(missing.notes.as_deref(), Some("my note"));
+        let _ = std::fs::remove_dir_all(&database.image_dir);
+    }
+
+    /// The second click of a double click arrives while the first paste is
+    /// still decoding its image. It must not start another paste, and the
+    /// guard must release however the first one ends.
+    #[test]
+    fn a_second_paste_is_refused_until_the_first_has_finished() {
+        let first = PasteInFlight::try_begin().expect("the first paste starts");
+        assert!(
+            PasteInFlight::try_begin().is_none(),
+            "a paste already in flight must refuse another"
+        );
+        assert!(PasteInFlight::try_begin().is_none());
+
+        drop(first);
+        let next = PasteInFlight::try_begin().expect("pasting works again once it finished");
+        drop(next);
+    }
+
+    async fn on_disk_database() -> (Database, std::path::PathBuf) {
+        let directory =
+            std::env::temp_dir().join(format!("cubby-commands-disk-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).expect("temp dir should be created");
+        let path = directory.join("cubby.db");
+        let (database, _notices) = Database::new(path.to_str().expect("utf-8 path"))
+            .await
+            .expect("database should open");
+        database.migrate().await.expect("migration should succeed");
+        (database, directory)
+    }
+
+    /// A stand-in for a rolling backup that still holds history the user is
+    /// about to delete.
+    fn write_stale_backup(directory: &std::path::Path) -> std::path::PathBuf {
+        let backup = directory.join("cubby.db.bak");
+        std::fs::write(&backup, b"a copy that still holds the deleted clips")
+            .expect("backup stand-in should write");
+        backup
+    }
+
+    /// Deleting a clip has to remove it from the rolling backup too, or a
+    /// deleted password comes back when the history is restored from it.
+    #[tokio::test]
+    async fn deleting_a_clip_removes_the_rolling_backup_that_still_holds_it() {
+        for hard_delete in [true, false] {
+            let (database, directory) = on_disk_database().await;
+            insert_aged_text(&database, "secret", 1, None, 0).await;
+            let backup = write_stale_backup(&directory);
+
+            delete_clip_in_database(&database, "secret", hard_delete)
+                .await
+                .expect("delete should succeed");
+
+            assert!(
+                !backup.exists(),
+                "the backup must not outlive the clip (hard_delete = {hard_delete})"
+            );
+            database.pool.close().await;
+            let _ = std::fs::remove_dir_all(directory);
+        }
+    }
+
+    /// Clear all history and Clear unpinned both drop the rolling backup. It was
+    /// a full copy of what the user just cleared.
+    #[tokio::test]
+    async fn clearing_history_removes_the_rolling_backup() {
+        for preserve_kept in [true, false] {
+            let (database, directory) = on_disk_database().await;
+            insert_aged_text(&database, "loose", 1, None, 0).await;
+            let backup = write_stale_backup(&directory);
+
+            let deleted = clear_history_in_database(&database, preserve_kept)
+                .await
+                .expect("clear should succeed");
+
+            assert_eq!(deleted, 1);
+            assert!(
+                !backup.exists(),
+                "the backup must not outlive a clear (preserve_kept = {preserve_kept})"
+            );
+            database.pool.close().await;
+            let _ = std::fs::remove_dir_all(directory);
+        }
+    }
+
+    /// Retention is not a user delete. It leaves the recovery copy alone.
+    #[tokio::test]
+    async fn retention_leaves_the_rolling_backup_alone() {
+        let (database, directory) = on_disk_database().await;
+        insert_aged_text(&database, "aged", 400, None, 0).await;
+        let backup = write_stale_backup(&directory);
+
+        let (deleted, _) = enforce_retention_in_pool(&database.pool, 0, 30)
+            .await
+            .expect("retention should succeed");
+
+        assert_eq!(deleted, 1);
+        assert!(backup.exists());
+        database.pool.close().await;
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    /// An import keeps the source capture date in `created_at` and restarts the
+    /// keep-for clock in `last_accessed`. Retention has to honor that clock for
+    /// text as well as images, or a restored history is swept by the first
+    /// capture after the import.
+    #[tokio::test]
+    async fn retention_gives_imported_old_clips_a_full_keep_for_window() {
+        let database = test_database().await;
+        insert_aged_text(&database, "native-old", 400, None, 0).await;
+        insert_aged_text(&database, "imported-old", 400, None, 0).await;
+        insert_aged_image(&database, "imported-old-image", 400, 0, "pending", None).await;
+        sqlx::query(
+            "UPDATE clips SET last_accessed = CURRENT_TIMESTAMP WHERE uuid LIKE 'imported-%'",
+        )
+        .execute(&database.pool)
+        .await
+        .expect("import clock should reset");
+
+        let (deleted, _) = enforce_retention_in_pool(&database.pool, 0, 30)
+            .await
+            .expect("retention should succeed");
+
+        assert_eq!(deleted, 1, "only the natively old clip ages out");
+        assert_eq!(
+            clip_uuids(&database).await,
+            vec!["imported-old", "imported-old-image"]
+        );
+
+        // The window is a real clock, not an exemption: once it has passed too,
+        // the imported clips age out like any other.
+        sqlx::query(
+            "UPDATE clips SET last_accessed = datetime('now', '-31 days') WHERE uuid LIKE 'imported-%'",
+        )
+        .execute(&database.pool)
+        .await
+        .expect("import clock should age");
+        let (deleted, _) = enforce_retention_in_pool(&database.pool, 0, 30)
+            .await
+            .expect("retention should succeed");
+        assert_eq!(deleted, 2);
+    }
+
+    /// A paste bumps `created_at`. That restarts the keep-for clock for an
+    /// image as well as for text.
+    #[tokio::test]
+    async fn using_an_old_clip_restarts_its_keep_for_clock() {
+        let database = test_database().await;
+        insert_aged_text(&database, "used-text", 400, None, 0).await;
+        insert_aged_image(&database, "used-image", 400, 0, "pending", None).await;
+        insert_aged_text(&database, "unused-text", 400, None, 0).await;
+        mark_clip_used(&database.pool, "used-text", true).await;
+        mark_clip_used(&database.pool, "used-image", true).await;
+
+        let (deleted, _) = enforce_retention_in_pool(&database.pool, 0, 30)
+            .await
+            .expect("retention should succeed");
+
+        assert_eq!(deleted, 1);
+        assert_eq!(clip_uuids(&database).await, vec!["used-image", "used-text"]);
     }
 
     /// Insert an aged image clip plus its `clip_images` blob row for the

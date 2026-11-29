@@ -16,6 +16,7 @@ import { useSystemAccent } from './hooks/useSystemAccent';
 import { useUpdater } from './hooks/useUpdater';
 import { useRevealedClips } from './hooks/useRevealedClips';
 import { isImeKey, shouldCaptureTypeToSearch } from './utils/flyoutSearch';
+import { pressLeavesFocusAlone, releaseStrayFocus } from './utils/keyboardTarget';
 import { folderSelectionAfterReload } from './utils/folderSelection';
 import { clipListPageArgs, nextPageCursor } from './utils/clipListPage';
 import {
@@ -232,6 +233,12 @@ function App() {
   // every dismissal path (Esc, click-away, and post-paste hide).
   useEffect(() => {
     const unlisten = appWindow.onFocusChanged(({ payload: focused }) => {
+      // React state is reset below, but DOM focus is not part of it. A control
+      // left focused by the last interaction would otherwise take the first
+      // keys of the next open: arrows dead, Enter re-pressing a filter tab.
+      // Released on hide, and again on show for the hides that arrive without a
+      // blur event (Windows can deny the initial focus handoff).
+      releaseStrayFocus(document, focused);
       if (focused) {
         showHotkeyStartupNotice();
         return;
@@ -634,8 +641,15 @@ function App() {
     }
   };
 
+  // One paste at a time. A large image takes a few hundred milliseconds to
+  // restore and the flyout is still on screen for all of it, so the second
+  // click of a double click used to start a second paste. The backend refuses
+  // a repeat as well; this keeps the request from being sent at all.
+  const pasteInFlightRef = useRef(false);
+
   const handlePaste = useCallback(
     async (clipId: string, plainText: boolean = false) => {
+      if (pasteInFlightRef.current) return;
       try {
         const clip = clips.find((c) => c.id === clipId);
         if (!clip) return;
@@ -648,10 +662,13 @@ function App() {
           return;
         }
 
+        pasteInFlightRef.current = true;
         await invoke('paste_clip', { id: clipId, plainText });
       } catch (error) {
         console.error('Failed to paste clip:', error);
         toast.error(`Failed to paste clip: ${String(error)}`);
+      } finally {
+        pasteInFlightRef.current = false;
       }
     },
     [clips]
@@ -680,11 +697,15 @@ function App() {
   );
 
   const handlePasteOcrText = useCallback(async (clipId: string) => {
+    if (pasteInFlightRef.current) return;
+    pasteInFlightRef.current = true;
     try {
       await invoke('paste_ocr_text', { id: clipId });
     } catch (error) {
       console.error('Failed to paste recognized text:', error);
       toast.error('Failed to paste recognized text');
+    } finally {
+      pasteInFlightRef.current = false;
     }
   }, []);
 
@@ -1077,6 +1098,11 @@ function App() {
     <div
       data-el="app-root"
       className={`relative h-screen w-full overflow-hidden bg-transparent ${windowGeometry}`}
+      // A press on a button clicks it without moving keyboard focus onto it, so
+      // the arrow keys, Enter and Escape keep driving the list afterwards.
+      onMouseDownCapture={(event) => {
+        if (pressLeavesFocusAlone(event.target)) event.preventDefault();
+      }}
     >
       <div
         data-el="app-window"
@@ -1203,7 +1229,7 @@ function App() {
             message={
               clearRequest === 'all'
                 ? 'Remove every item from Cubby, including pinned items? This cannot be undone.'
-                : 'Remove every unpinned item from Cubby? Your pinned items will stay.'
+                : 'Remove everything that is not pinned or in a folder? Pinned items and clips in folders will stay.'
             }
             confirmText={
               isClearing

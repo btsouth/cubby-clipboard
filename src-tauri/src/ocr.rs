@@ -217,15 +217,11 @@ fn union_boxes(boxes: &[OcrWordBox]) -> OcrWordBox {
     merged
 }
 
-const MAX_ENCODED_IMAGE_BYTES: usize = 128 * 1024 * 1024;
-const MAX_SOURCE_DIMENSION: u32 = 16_384;
-// Bounds the fully-decoded RGBA buffer (~4 bytes/pixel) and everything derived
-// from it. 48 MP keeps 8K desktop screenshots (33 MP) comfortably in range while
-// capping the decode near ~192 MB, so the resize / BGRA-swap / WinRT-buffer steps
-// that follow don't push the transient peak as high as the old 64 MP (256 MB)
-// limit allowed.
-const MAX_SOURCE_PIXELS: u64 = 48_000_000;
-const MAX_DECODE_ALLOCATION_BYTES: u64 = 256 * 1024 * 1024;
+// Shared with capture, the thumbnail, paste and import so one source can never
+// be accepted by one path and refused by another.
+use crate::image_limits::{
+    MAX_DECODE_ALLOCATION_BYTES, MAX_ENCODED_IMAGE_BYTES, MAX_SOURCE_DIMENSION, MAX_SOURCE_PIXELS,
+};
 
 fn source_dimensions(png_bytes: &[u8]) -> Result<(u32, u32), String> {
     use image::io::Reader as ImageReader;
