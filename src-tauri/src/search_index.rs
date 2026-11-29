@@ -516,6 +516,11 @@ impl SearchIndex {
         self.generation.fetch_add(1, Ordering::AcqRel);
         *self.state.write() = None;
     }
+
+    #[cfg(test)]
+    pub(crate) fn is_built(&self) -> bool {
+        self.state.read().is_some()
+    }
 }
 
 fn normalize(value: &str) -> String {
@@ -567,7 +572,6 @@ pub(crate) fn search_terms(query: &str) -> Vec<String> {
     if !word.is_empty() {
         terms.push(word);
     }
-    terms.dedup();
     terms
 }
 

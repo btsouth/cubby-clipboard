@@ -45,9 +45,7 @@ fn stored_file_name(file_path: &str) -> Option<&str> {
 /// file of that name exists inside it. The result is always inside `image_dir`,
 /// so resolving never widens what the delete guard below may unlink (SBS-987).
 pub(crate) fn resolve_clip_image_path(image_dir: &Path, file_path: &str) -> Option<PathBuf> {
-    if file_path.is_empty() {
-        return None;
-    }
+    // An empty path has no parent and no file name, so it resolves to nothing.
     if is_managed_image_path(image_dir, file_path) {
         return Some(PathBuf::from(file_path));
     }

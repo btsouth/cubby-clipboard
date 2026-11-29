@@ -84,6 +84,14 @@ export function pressLeavesFocusAlone(target: EventTarget | null): boolean {
   return target.closest(PRESS_WITHOUT_FOCUS_SELECTOR) !== null;
 }
 
+/** Mouse-down handler for a surface whose buttons should not take focus. */
+export function keepFocusOnPress(event: {
+  target: EventTarget | null;
+  preventDefault: () => void;
+}): void {
+  if (pressLeavesFocusAlone(event.target)) event.preventDefault();
+}
+
 /**
  * Drop focus from a leftover control so the next keystroke goes to the
  * document. Called when the flyout hides and again when it shows, so a control

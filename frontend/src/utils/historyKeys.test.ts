@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import { historyListKeyAction } from './historyKeys';
+import { describe, expect, it, vi } from 'vitest';
+import { applyHistoryListKey, historyListKeyAction } from './historyKeys';
 import { classifyKeyboardTarget } from './keyboardTarget';
 
 const SEARCH = '[data-el="history-search-input"]';
@@ -66,5 +66,94 @@ describe('historyListKeyAction', () => {
     expect(action('ArrowDown', document.body, { altKey: true })).toBeNull();
     expect(action('Home', document.body)).toBeNull();
     expect(action('a', document.body)).toBeNull();
+  });
+});
+
+describe('applyHistoryListKey', () => {
+  const clips = [{ id: 'a' }, { id: 'b' }, { id: 'c' }];
+
+  function press(
+    key: string,
+    target: Element,
+    selectedId: string | null,
+    extra: { shiftKey?: boolean; clips?: { id: string }[] } = {}
+  ) {
+    const list = {
+      clips: extra.clips ?? clips,
+      selectedId,
+      select: vi.fn(),
+      copy: vi.fn(),
+      remove: vi.fn(),
+    };
+    const used = applyHistoryListKey(
+      { key, shiftKey: extra.shiftKey },
+      classifyKeyboardTarget(target, SEARCH),
+      target.matches('[data-el="clip-list"]'),
+      list
+    );
+    return { used, ...list };
+  }
+
+  it('moves the selection from the search field in the direction of the arrow', () => {
+    const search = element('<input data-el="history-search-input" />');
+
+    const down = press('ArrowDown', search, 'a');
+    expect(down.used).toBe(true);
+    expect(down.select).toHaveBeenCalledExactlyOnceWith('b');
+
+    const up = press('ArrowUp', search, 'b');
+    expect(up.used).toBe(true);
+    expect(up.select).toHaveBeenCalledExactlyOnceWith('a');
+
+    // Nothing selected yet: the first press lands on the first row.
+    expect(press('ArrowDown', document.body, null).select).toHaveBeenCalledExactlyOnceWith('a');
+  });
+
+  it('leaves the key alone when there is nothing to move to', () => {
+    const empty = press('ArrowDown', document.body, null, { clips: [] });
+    expect(empty.used).toBe(false);
+    expect(empty.select).not.toHaveBeenCalled();
+  });
+
+  it('copies the selected clip on Enter, as plain text with Shift', () => {
+    const plain = press('Enter', document.body, 'b');
+    expect(plain.used).toBe(true);
+    expect(plain.copy).toHaveBeenCalledExactlyOnceWith('b', false);
+    expect(plain.remove).not.toHaveBeenCalled();
+    expect(plain.select).not.toHaveBeenCalled();
+
+    const shifted = press('Enter', document.body, 'b', { shiftKey: true });
+    expect(shifted.copy).toHaveBeenCalledExactlyOnceWith('b', true);
+  });
+
+  it('deletes the selected clip on Delete, but not from the search field', () => {
+    const removed = press('Delete', document.body, 'c');
+    expect(removed.used).toBe(true);
+    expect(removed.remove).toHaveBeenCalledExactlyOnceWith('c');
+    expect(removed.copy).not.toHaveBeenCalled();
+
+    const typing = press('Delete', element('<input data-el="history-search-input" />'), 'c');
+    expect(typing.used).toBe(false);
+    expect(typing.remove).not.toHaveBeenCalled();
+  });
+
+  it('does not use Enter or Delete while nothing is selected', () => {
+    for (const key of ['Enter', 'Delete']) {
+      const result = press(key, document.body, null);
+      expect(result.used).toBe(false);
+      expect(result.copy).not.toHaveBeenCalled();
+      expect(result.remove).not.toHaveBeenCalled();
+    }
+  });
+
+  it('leaves every key to a control that owns it', () => {
+    const button = element('<button>All</button>');
+    for (const key of ['Enter', 'Delete', 'Home']) {
+      const result = press(key, button, 'a');
+      expect(result.used).toBe(false);
+      expect(result.copy).not.toHaveBeenCalled();
+      expect(result.remove).not.toHaveBeenCalled();
+      expect(result.select).not.toHaveBeenCalled();
+    }
   });
 });

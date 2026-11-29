@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { classifyKeyboardTarget, pressLeavesFocusAlone, releaseStrayFocus } from './keyboardTarget';
+import {
+  classifyKeyboardTarget,
+  keepFocusOnPress,
+  pressLeavesFocusAlone,
+  releaseStrayFocus,
+} from './keyboardTarget';
 
 describe('classifyKeyboardTarget', () => {
   it('recognizes native controls and descendants of buttons and links', () => {
@@ -111,6 +116,28 @@ describe('pressLeavesFocusAlone', () => {
   });
 });
 
+describe('keepFocusOnPress', () => {
+  const pressOn = (html: string, selector: string) => {
+    const host = document.createElement('div');
+    host.innerHTML = html;
+    document.body.append(host);
+    const event = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
+    host.addEventListener('mousedown', keepFocusOnPress, true);
+    host.querySelector(selector)?.dispatchEvent(event);
+    host.remove();
+    return event;
+  };
+
+  it('cancels the press on a button so focus stays with the list', () => {
+    expect(pressOn('<button><span>Images</span></button>', 'span').defaultPrevented).toBe(true);
+  });
+
+  it('lets a press reach a field or plain content untouched', () => {
+    expect(pressOn('<input />', 'input').defaultPrevented).toBe(false);
+    expect(pressOn('<p>clip text</p>', 'p').defaultPrevented).toBe(false);
+  });
+});
+
 describe('releaseStrayFocus', () => {
   const focusNew = (tag: string) => {
     const element = document.createElement(tag);
@@ -145,5 +172,11 @@ describe('releaseStrayFocus', () => {
     expect(document.activeElement).toBe(document.body);
     releaseStrayFocus(document, false);
     expect(document.activeElement).toBe(document.body);
+  });
+
+  it('copes with a document that has no active element', () => {
+    const blank = { activeElement: null } as unknown as Document;
+    expect(() => releaseStrayFocus(blank, false)).not.toThrow();
+    expect(() => releaseStrayFocus(blank, true)).not.toThrow();
   });
 });

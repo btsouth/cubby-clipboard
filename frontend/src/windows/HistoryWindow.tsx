@@ -14,8 +14,7 @@ import { useSystemAccent } from '../hooks/useSystemAccent';
 import { useRevealedClips } from '../hooks/useRevealedClips';
 import { collectBulkCopyText, type BulkCopyTextResult } from '../utils/bulkCopy';
 import { shortcutsSuspended } from '../utils/flyoutSearch';
-import { steppedSelection } from '../utils/listNavigation';
-import { historyListKeyAction } from '../utils/historyKeys';
+import { applyHistoryListKey } from '../utils/historyKeys';
 import { customRange, DATE_PRESET_LABELS, DatePreset, presetRange } from '../utils/dateRange';
 import { folderSelectionAfterReload } from '../utils/folderSelection';
 import { classifyKeyboardTarget } from '../utils/keyboardTarget';
@@ -779,34 +778,24 @@ export function HistoryWindow() {
         document.querySelector<HTMLInputElement>('[data-el="history-search-input"]')?.focus();
         return;
       }
-      // Which keys reach the list from where is decided in one place
-      // (historyListKeyAction). The listbox is intentionally interactive, but
-      // its active descendant still uses History's Enter and Delete actions;
-      // nested controls stay excluded because only the listbox element itself
-      // counts as the focus owner.
-      const action = historyListKeyAction(
+      // Which keys reach the list from where, and what they do there, is
+      // decided in one place (historyKeys). The listbox is intentionally
+      // interactive, but its active descendant still uses History's Enter and
+      // Delete actions; nested controls stay excluded because only the listbox
+      // element itself counts as the focus owner.
+      const used = applyHistoryListKey(
         event,
         { isInteractive, isSearch, usesArrowKeys },
-        isClipListFocusOwner
-      );
-      if (action === 'move-selection') {
-        if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
-        const nextId = steppedSelection(clipsRef.current, selectedClipId, event.key);
-        if (nextId) {
-          event.preventDefault();
-          setSelectedClipId(nextId);
+        isClipListFocusOwner,
+        {
+          clips: clipsRef.current,
+          selectedId: selectedClipId,
+          select: setSelectedClipId,
+          copy: handleCopy,
+          remove: handleDelete,
         }
-        return;
-      }
-      if (action === 'copy-selected' && selectedClipId) {
-        event.preventDefault();
-        handleCopy(selectedClipId, event.shiftKey);
-        return;
-      }
-      if (action === 'delete-selected' && selectedClipId) {
-        event.preventDefault();
-        handleDelete(selectedClipId);
-      }
+      );
+      if (used) event.preventDefault();
     };
 
     document.addEventListener('keydown', onKeyDown);

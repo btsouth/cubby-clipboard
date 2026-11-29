@@ -1,4 +1,5 @@
 import type { KeyboardTargetState } from './keyboardTarget';
+import { steppedSelection } from './listNavigation';
 
 export type HistoryListKeyAction = 'move-selection' | 'copy-selected' | 'delete-selected' | null;
 
@@ -36,4 +37,44 @@ export function historyListKeyAction(
     return !target.isInteractive || isClipListFocusOwner ? 'delete-selected' : null;
   }
   return null;
+}
+
+export interface HistoryListKeyContext {
+  clips: readonly { id: string }[];
+  selectedId: string | null;
+  select: (id: string) => void;
+  /** Shift+Enter copies as plain text. */
+  copy: (id: string, plainText: boolean) => void;
+  remove: (id: string) => void;
+}
+
+/**
+ * Carry out a key press on the History list. Returns true when the key was
+ * used, so the caller can stop its default action (the caret jumping in the
+ * search field, Enter pressing something else).
+ */
+export function applyHistoryListKey(
+  event: { key: string; altKey?: boolean; shiftKey?: boolean },
+  target: Pick<KeyboardTargetState, 'isInteractive' | 'isSearch' | 'usesArrowKeys'>,
+  isClipListFocusOwner: boolean,
+  list: HistoryListKeyContext
+): boolean {
+  const action = historyListKeyAction(event, target, isClipListFocusOwner);
+  if (action === 'move-selection') {
+    const nextId = steppedSelection(
+      list.clips,
+      list.selectedId,
+      event.key === 'ArrowUp' ? 'ArrowUp' : 'ArrowDown'
+    );
+    if (nextId === null) return false;
+    list.select(nextId);
+    return true;
+  }
+  if (action === null || list.selectedId === null) return false;
+  if (action === 'copy-selected') {
+    list.copy(list.selectedId, event.shiftKey === true);
+  } else {
+    list.remove(list.selectedId);
+  }
+  return true;
 }

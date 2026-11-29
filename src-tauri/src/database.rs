@@ -3506,6 +3506,50 @@ mod tests {
         let _ = std::fs::remove_dir_all(directory);
     }
 
+    /// A purge that gets the backup off disk settles an earlier one that could
+    /// not. Left pending, the next refresh would skip the near-empty guard for
+    /// a history that no longer has anything to hide.
+    #[tokio::test]
+    async fn a_purge_that_succeeds_settles_an_earlier_pending_one() {
+        for backup_on_disk in [true, false] {
+            let directory = temp_dir();
+            let database_path = directory.join("cubby.db");
+            write_clips_file(&database_path, 2).await;
+            if backup_on_disk {
+                write_clips_file(&rolling_backup_path(&database_path), 1000).await;
+            }
+            super::set_backup_must_be_replaced(&database_path, true);
+
+            purge_rolling_backup_at(&database_path, remove_backup_file).await;
+
+            assert!(!rolling_backup_path(&database_path).exists());
+            assert!(
+                !super::backup_must_be_replaced(&database_path),
+                "nothing is left to replace (backup on disk before: {backup_on_disk})"
+            );
+            let _ = std::fs::remove_dir_all(directory);
+        }
+    }
+
+    /// The scheduler sleeps for an hour between checks. A purge wakes it so
+    /// the session is not left without a recovery copy until then.
+    #[tokio::test]
+    async fn a_purge_wakes_the_backup_scheduler() {
+        let directory = temp_dir();
+        let database_path = directory.join("cubby.db");
+        write_clips_file(&database_path, 2).await;
+
+        purge_rolling_backup_at(&database_path, remove_backup_file).await;
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            super::ROLLING_BACKUP_WAKE.notified(),
+        )
+        .await
+        .expect("a purge must wake the scheduler");
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
     /// If neither the removal nor the immediate replacement works, the purge
     /// stays pending: the next tick replaces the backup even though it looks
     /// fresh and the guard would refuse it.

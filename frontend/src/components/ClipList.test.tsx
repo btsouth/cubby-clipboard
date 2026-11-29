@@ -142,13 +142,17 @@ describe('ClipList card actions', () => {
     unmount();
 
     const onCardContextMenu = vi.fn();
-    render(<ClipList {...listProps({ onCardContextMenu })} />);
+    const props = listProps({ onCardContextMenu });
+    render(<ClipList {...props} />);
     const more = screen.getAllByRole('button', { name: 'More clip actions' });
     expect(more).toHaveLength(2);
 
     fireEvent.click(more[1]);
     expect(onCardContextMenu).toHaveBeenCalledOnce();
     expect(onCardContextMenu).toHaveBeenCalledWith(expect.anything(), 'second');
+    // Opening the menu is not a click on the row underneath.
+    expect(props.onSelectClip).not.toHaveBeenCalled();
+    expect(props.onPaste).not.toHaveBeenCalled();
   });
 
   it('still suppresses the native menu on right-click when there is no handler', () => {

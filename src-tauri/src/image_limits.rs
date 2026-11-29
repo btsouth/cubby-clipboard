@@ -120,10 +120,15 @@ pub(crate) mod test_images {
     /// what a hostile clipboard owner sends: the cost is all in what the
     /// decoder is asked to allocate.
     pub(crate) fn png_declaring(width: u32, height: u32) -> Vec<u8> {
+        png_declaring_depth(width, height, 8)
+    }
+
+    /// The same, with `bit_depth` bits per channel (8 or 16).
+    pub(crate) fn png_declaring_depth(width: u32, height: u32, bit_depth: u8) -> Vec<u8> {
         let mut header = Vec::new();
         header.extend_from_slice(&width.to_be_bytes());
         header.extend_from_slice(&height.to_be_bytes());
-        header.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA, no interlace
+        header.extend_from_slice(&[bit_depth, 6, 0, 0, 0]); // RGBA, no interlace
         let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
         png.extend_from_slice(&chunk(b"IHDR", &header));
         // An empty zlib stream: enough for a reader to accept the header.
@@ -164,10 +169,10 @@ pub(crate) mod test_images {
 
 #[cfg(test)]
 mod tests {
-    use super::test_images::{png, png_declaring};
+    use super::test_images::{png, png_declaring, png_declaring_depth};
     use super::{
         check_dimensions, decode_within_limits, encoded_dimensions, exceeds_decode_limits,
-        MAX_SOURCE_DIMENSION,
+        MAX_ENCODED_IMAGE_BYTES, MAX_SOURCE_DIMENSION,
     };
 
     #[test]
@@ -221,6 +226,39 @@ mod tests {
         assert!(!exceeds_decode_limits(&bytes));
         let image = decode_within_limits(&bytes).expect("an ordinary png decodes");
         assert_eq!((image.width(), image.height()), (40, 30));
+    }
+
+    /// The encoded size is checked before anything tries to read the bytes.
+    #[test]
+    fn bytes_over_the_encoded_size_limit_are_refused_as_too_large() {
+        let oversized = vec![0u8; MAX_ENCODED_IMAGE_BYTES + 1];
+
+        let error = encoded_dimensions(&oversized).unwrap_err();
+        assert!(
+            error.contains("too large to decode safely"),
+            "the size limit, not a format error, must be what stops it: {error}"
+        );
+        assert!(exceeds_decode_limits(&oversized));
+        let error = decode_within_limits(&oversized).unwrap_err();
+        assert!(error.contains("too large to decode safely"), "{error}");
+
+        // The same bytes one under the limit are merely unreadable.
+        let unreadable = &oversized[..MAX_ENCODED_IMAGE_BYTES];
+        assert!(!exceeds_decode_limits(unreadable));
+    }
+
+    /// 40 MP passes the pixel limit, but at 16 bits per channel it decodes to
+    /// 320 MiB. The allocation cap refuses it before the buffer is reserved.
+    #[test]
+    fn a_deep_image_within_the_pixel_limit_is_stopped_by_the_allocation_cap() {
+        let deep = png_declaring_depth(8000, 5000, 16);
+        assert_eq!(encoded_dimensions(&deep), Ok((8000, 5000)));
+
+        let error = decode_within_limits(&deep).unwrap_err().to_lowercase();
+        assert!(
+            error.contains("memory limit"),
+            "the allocation cap, not a decode failure, must be what stops it: {error}"
+        );
     }
 
     /// Unreadable is not the same as too large.

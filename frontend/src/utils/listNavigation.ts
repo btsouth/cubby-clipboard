@@ -11,8 +11,8 @@ export function steppedSelection<T extends { id: string }>(
   key: 'ArrowUp' | 'ArrowDown'
 ): string | null {
   if (items.length === 0) return null;
+  // An index of -1 (nothing selected) clamps to the first row either way.
   const selectedIndex = items.findIndex((item) => item.id === selectedId);
-  if (selectedIndex < 0) return items[0].id;
   const step = key === 'ArrowDown' ? 1 : -1;
   const nextIndex = Math.min(Math.max(selectedIndex + step, 0), items.length - 1);
   return items[nextIndex].id;

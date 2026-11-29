@@ -5653,6 +5653,33 @@ mod tests {
         );
     }
 
+    /// Only a window around the match is read. When that window is cut short
+    /// of the clip's start or end, the snippet says so even if what is left
+    /// inside it is too short to need cropping.
+    #[test]
+    fn a_snippet_cut_from_a_larger_clip_is_marked_at_both_ends() {
+        let gap = " ".repeat(super::TEXT_MATCH_CONTEXT_BYTES + 8);
+        let body = format!("alpha{gap}needle{gap}omega");
+        let preview: String = body.chars().take(200).collect();
+
+        let matched = build_text_match(body.as_bytes(), &preview, &terms("needle"))
+            .expect("a hit outside the preview should produce a snippet");
+
+        assert_eq!(matched.matched, "needle");
+        assert!(matched.before.starts_with('…'), "{:?}", matched.before);
+        assert!(matched.after.ends_with('…'), "{:?}", matched.after);
+        assert!(!matched.before.contains("alpha"));
+        assert!(!matched.after.contains("omega"));
+
+        // A clip that fits in the window is not marked as cut.
+        let short = format!("{}needle tail", "lead ".repeat(60));
+        let preview: String = short.chars().take(200).collect();
+        let matched = build_text_match(short.as_bytes(), &preview, &terms("needle"))
+            .expect("a hit outside the preview should produce a snippet");
+        assert!(!matched.after.ends_with('…'), "{:?}", matched.after);
+        assert_eq!(matched.after, " tail");
+    }
+
     /// When the row's own preview already shows every search word there is
     /// nothing to add.
     #[test]
@@ -6134,6 +6161,19 @@ mod tests {
             clipboard_contents_for_restore(&image_clip, Some(&png), &files, false).unwrap();
         assert_eq!(image_contents.len(), 1);
         assert!(matches!(&image_contents[0], ClipboardContent::Image(_)));
+
+        // A stored image over the decode limits is refused from its header,
+        // before anything is allocated for it.
+        let oversized = crate::image_limits::test_images::png_declaring(20_000, 20_000);
+        let Err(error) =
+            clipboard_contents_for_restore(&image_clip, Some(&oversized), &files, false)
+        else {
+            panic!("an oversized image must not be restored");
+        };
+        assert!(
+            error.contains("exceed the safe decode limit"),
+            "the limit, not a decode failure, must be what stops it: {error}"
+        );
     }
 
     #[tokio::test]
@@ -6753,12 +6793,22 @@ mod tests {
             let (database, directory) = on_disk_database().await;
             insert_aged_text(&database, "loose", 1, None, 0).await;
             let backup = write_stale_backup(&directory);
+            database
+                .search_index
+                .ensure_ready(&database.pool, &database.crypto)
+                .await
+                .expect("the index should build");
+            assert!(database.search_index.is_built());
 
             let deleted = clear_history_in_database(&database, preserve_kept)
                 .await
                 .expect("clear should succeed");
 
             assert_eq!(deleted, 1);
+            assert!(
+                !database.search_index.is_built(),
+                "search must not keep answering from the cleared history"
+            );
             assert!(
                 !backup.exists(),
                 "the backup must not outlive a clear (preserve_kept = {preserve_kept})"

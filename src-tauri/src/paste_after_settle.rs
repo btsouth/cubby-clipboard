@@ -154,6 +154,23 @@ mod tests {
         }
     }
 
+    /// Using a clip moves it to the top, and nothing else tells the windows.
+    /// Both restore paths announce the new order once the flyout is hidden.
+    #[test]
+    fn restore_sites_announce_the_new_history_order() {
+        let src = include_str!("commands.rs");
+        for needle in [
+            "async fn restore_clip(",
+            "async fn restore_recognized_text(",
+        ] {
+            let body = rust_fn_body(src, needle);
+            assert!(
+                body.contains("announce_history_reordered(window);"),
+                "{needle} must announce the reorder, or the flyout keeps its old order"
+            );
+        }
+    }
+
     #[test]
     fn production_helper_rechecks_focus_after_settle() {
         let src = include_str!("paste_engine.rs");
