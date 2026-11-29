@@ -4662,6 +4662,35 @@ mod tests {
         assert_eq!(&preview[..8], b"\x89PNG\r\n\x1a\n");
     }
 
+    /// A scrolling screenshot is long on one side only. It gets a thumbnail.
+    #[test]
+    fn a_tall_screenshot_gets_a_thumbnail() {
+        let tall = crate::image_limits::test_images::png(64, 20_000);
+        let preview = super::create_image_preview(&tall).expect("a tall image previews");
+        assert_eq!(&preview[..8], b"\x89PNG\r\n\x1a\n");
+    }
+
+    /// Capture from `CF_DIB` and paste of a stored tall screenshot. The DIB
+    /// fixture has no pixels, so it fails to decode, but not on the limit.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_tall_screenshot_is_captured_from_dib_and_pasted() {
+        use crate::image_limits::test_images::{dib_declaring, png};
+        for (width, height) in [(1080, 20_000), (1080, -20_000)] {
+            if let Err(error) = super::decode_clipboard_dib(dib_declaring(width, height)) {
+                assert!(
+                    !error.contains("exceed the safe decode limit"),
+                    "{width}x{height} is within the limits: {error}"
+                );
+            }
+        }
+        let tall = png(64, 20_000);
+        let Ok(prepared) = super::prepare_image_clipboard_formats(&tall) else {
+            panic!("a stored tall screenshot must paste");
+        };
+        assert_eq!(prepared.dib.len(), 40 + 64 * 20_000 * 4);
+    }
+
     /// `CF_DIB` from any clipboard owner, a remote RDP peer included. The BMP
     /// decoder accepts up to 65535 x 65535 and allocates it all up front.
     #[cfg(target_os = "windows")]

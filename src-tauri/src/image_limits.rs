@@ -14,7 +14,19 @@ use image::io::{Limits, Reader as ImageReader};
 use std::io::Cursor;
 
 pub(crate) const MAX_ENCODED_IMAGE_BYTES: usize = 128 * 1024 * 1024;
-pub(crate) const MAX_SOURCE_DIMENSION: u32 = 16_384;
+/// The longest side Cubby will decode. Memory is bounded by the pixel and
+/// allocation caps below, not by this; a per-side cap at 16,384 refused tall
+/// scrolling screenshots (1080 x 20000 is 22 MP) that fit those caps easily,
+/// and stopped such clips already in history from pasting.
+///
+/// 65,535 is the hard limit of the BMP decoder that reads `CF_DIB` capture
+/// (`MAX_WIDTH_HEIGHT` in `image::codecs::bmp`, which refuses anything larger).
+/// PNG allows up to 2^31 - 1 per side and `CF_DIB` (`BITMAPINFOHEADER`, signed
+/// 32-bit sides) about as much, so the BMP decoder is the tightest real limit.
+/// Using it for every format keeps one rule: an image Cubby can capture from
+/// `CF_DIB` is one it can store, paste and copy, and Cubby never stores a PNG
+/// whose `CF_DIB` rendering its own capture would refuse.
+pub(crate) const MAX_SOURCE_DIMENSION: u32 = 65_535;
 // Bounds the fully-decoded RGBA buffer (~4 bytes/pixel) and everything derived
 // from it. 48 MP keeps 8K desktop screenshots (33 MP) comfortably in range while
 // capping the decode near ~192 MB, so the resize / BGRA-swap / WinRT-buffer steps
@@ -180,7 +192,25 @@ mod tests {
         assert!(check_dimensions(1, 1).is_ok());
         assert!(check_dimensions(1920, 1080).is_ok());
         assert!(check_dimensions(7680, 4320).is_ok());
-        assert!(check_dimensions(MAX_SOURCE_DIMENSION, 2000).is_ok());
+        // The longest side allowed, within the pixel budget.
+        assert!(check_dimensions(MAX_SOURCE_DIMENSION, 700).is_ok());
+        assert!(check_dimensions(700, MAX_SOURCE_DIMENSION).is_ok());
+    }
+
+    /// A scrolling screenshot is long on one side and modest in total. 1080 x
+    /// 20000 is 22 MP, under half the pixel budget, and has to be captured,
+    /// thumbnailed and pasted like any other screenshot.
+    #[test]
+    fn tall_scrolling_screenshots_are_within_the_limits() {
+        for (width, height) in [(1080, 20_000), (1920, 24_000), (20_000, 1080), (720, 65_535)] {
+            assert!(check_dimensions(width, height).is_ok(), "{width}x{height}");
+            let declared = png_declaring(width, height);
+            assert_eq!(encoded_dimensions(&declared), Ok((width, height)));
+            assert!(!exceeds_decode_limits(&declared), "{width}x{height}");
+        }
+        let tall = png(64, 20_000);
+        let image = decode_within_limits(&tall).expect("a tall png decodes");
+        assert_eq!((image.width(), image.height()), (64, 20_000));
     }
 
     #[test]

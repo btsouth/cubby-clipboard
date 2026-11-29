@@ -6182,6 +6182,12 @@ mod tests {
         assert_eq!(image_contents.len(), 1);
         assert!(matches!(&image_contents[0], ClipboardContent::Image(_)));
 
+        // A tall scrolling screenshot already in history still copies.
+        let tall = crate::image_limits::test_images::png(64, 20_000);
+        let tall_contents = clipboard_contents_for_restore(&image_clip, Some(&tall), &files, false)
+            .expect("a tall screenshot must still restore");
+        assert!(matches!(&tall_contents[0], ClipboardContent::Image(_)));
+
         // A stored image over the decode limits is refused from its header,
         // before anything is allocated for it.
         let oversized = crate::image_limits::test_images::png_declaring(20_000, 20_000);
