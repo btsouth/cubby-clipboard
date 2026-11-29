@@ -4629,7 +4629,9 @@ mod tests {
     /// committed and without holding the clipboard lock while it waits.
     #[test]
     fn forget_on_clear_purges_the_rolling_backup_after_the_delete_commits() {
-        let src = include_str!("clipboard.rs");
+        // A Windows checkout has CRLF line endings, and the end of the function
+        // is found by its closing line.
+        let src = include_str!("clipboard.rs").replace("\r\n", "\n");
         let start = src
             .find("async fn process_clipboard_clear")
             .expect("clear processor");
