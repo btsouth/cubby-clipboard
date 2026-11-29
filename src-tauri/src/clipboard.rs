@@ -3271,9 +3271,9 @@ async fn process_clipboard_clear(
     let uuid = recent.uuid.clone();
     let lookup = ForgetClipLookup::from_query(
         sqlx::query_as::<_, (i64, i64, i64)>(FORGET_LOOKUP_SQL)
-        .bind(&uuid)
-        .fetch_optional(pool)
-        .await,
+            .bind(&uuid)
+            .fetch_optional(pool)
+            .await,
         recent,
     );
 

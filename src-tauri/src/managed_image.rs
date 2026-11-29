@@ -55,13 +55,20 @@ fn stored_file_name(file_path: &str) -> Option<&str> {
 fn is_reserved_device_name(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
     let upper = stem.to_ascii_uppercase();
-    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") {
+    if matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
         return true;
     }
     // COM1-COM9 and LPT1-LPT9, including the superscript digits Win32 also
     // treats as device names.
     let mut chars = stem.chars();
-    let prefix: String = chars.by_ref().take(3).collect::<String>().to_ascii_uppercase();
+    let prefix: String = chars
+        .by_ref()
+        .take(3)
+        .collect::<String>()
+        .to_ascii_uppercase();
     let digit: Vec<char> = chars.collect();
     (prefix == "COM" || prefix == "LPT")
         && digit.len() == 1
@@ -384,12 +391,20 @@ mod tests {
         #[cfg(not(windows))]
         for name in refused {
             let file = name.rsplit(['/', '\\']).next().unwrap();
-            assert!(image_dir.join(file).exists(), "{name:?} must not be deleted");
+            assert!(
+                image_dir.join(file).exists(),
+                "{name:?} must not be deleted"
+            );
         }
         assert!(image_dir.join("3f2a.cubby").exists());
 
         // Ordinary names that only look close stay usable.
-        for name in ["console.cubby", "com10.cubby", "nul-3f2a.cubby", "a.b.cubby"] {
+        for name in [
+            "console.cubby",
+            "com10.cubby",
+            "nul-3f2a.cubby",
+            "a.b.cubby",
+        ] {
             std::fs::write(image_dir.join(name), b"ok").unwrap();
             assert_eq!(
                 resolve_clip_image_path(&image_dir, &format!("E:\\old\\{name}")).as_deref(),

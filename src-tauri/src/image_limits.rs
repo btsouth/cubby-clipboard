@@ -202,7 +202,12 @@ mod tests {
     /// thumbnailed and pasted like any other screenshot.
     #[test]
     fn tall_scrolling_screenshots_are_within_the_limits() {
-        for (width, height) in [(1080, 20_000), (1920, 24_000), (20_000, 1080), (720, 65_535)] {
+        for (width, height) in [
+            (1080, 20_000),
+            (1920, 24_000),
+            (20_000, 1080),
+            (720, 65_535),
+        ] {
             assert!(check_dimensions(width, height).is_ok(), "{width}x{height}");
             let declared = png_declaring(width, height);
             assert_eq!(encoded_dimensions(&declared), Ok((width, height)));
