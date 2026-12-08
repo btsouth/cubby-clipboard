@@ -43,7 +43,7 @@ if win.is_visible().unwrap_or(false) && win.is_focused().unwrap_or(false) {
     position_window_near_cursor(&win);
 }
 ```
-Both places must have identical toggle logic. Issue #6 was caused by `register_global_shortcut` missing the toggle.
+Both places must have identical toggle logic.
 
 ### Cursor-anchored flyout
 The main window is a compact flyout. `animate_window_show` reads the physical
@@ -123,43 +123,16 @@ pnpm run test
 ## Known Gotchas
 
 - **Removing a variable used in JSX** — TypeScript won't always catch `ReferenceError` at compile time if the variable is used inside a JSX expression that the TS compiler doesn't fully evaluate. Check relevant references when removing a variable and run the affected frontend checks.
-- **Two hotkey registration sites** — initial setup in `lib.rs::setup()` and re-registration in `commands::register_global_shortcut`. Both must have identical show/hide toggle logic.
 - **WiX MSI arm64** — both x64 and arm64 WiX MSIs are detected as x64 by komac. Use NSIS `*-setup.exe` for winget.
-- **`IS_ANIMATING` deadlock** — if a thread panics between setting `IS_ANIMATING = true` and resetting it to `false`, the window becomes permanently stuck. Always ensure the reset happens in all code paths.
-- **`clips.content_hash` is UNIQUE, and the insert path must still handle a failed lookup** — the `idx_clips_hash_unique` index means the database now rejects a duplicate rather than storing one, so a code path that treats a failed lookup as "no such row" no longer corrupts history. It still loses the capture, and reports it as a constraint violation rather than as the lookup failure it actually was. Handle the `Err` arm explicitly rather than collapsing it with `unwrap_or(None)`. The constraint is applied by `Database::enforce_content_hash_uniqueness`, which runs *after* the encrypted-storage and clip-format migrations because those rewrite `content_hash` and can create duplicates that did not exist before.
-- **New `src/bin/*.rs` targets ship to users** — anything cargo emits into `target/<triple>/release/` gets bundled next to `cubby.exe`. `autobins = false` turns off cargo's auto-discovery, so every diagnostic binary needs an explicit `[[bin]]` block with `required-features = ["dev-harness"]`; add the file without the block and it simply will not build. `v1.2.6` shipped `clipboard_probe.exe` (725 KB) this way. CI also fails the build if any executable other than `cubby.exe` appears in the release directory.
+- **`IS_ANIMATING` deadlock** — if a thread panics between setting `IS_ANIMATING = true` and resetting it to `false`, the window becomes permanently stuck. Reset it on every code path.
+- **`clips.content_hash` is unique (`idx_clips_hash_unique`); the insert path must still handle a failed lookup** — treating a failed lookup as "no such row" loses the capture and reports it as a constraint violation. Handle the `Err` arm explicitly rather than collapsing it with `unwrap_or(None)`. The constraint is applied by `Database::enforce_content_hash_uniqueness`, which runs *after* the encrypted-storage and clip-format migrations because those rewrite `content_hash` and can create duplicates that did not exist before.
+- **New `src/bin/*.rs` targets ship to users** — anything cargo emits into `target/<triple>/release/` gets bundled next to `cubby.exe`. `autobins = false` turns off cargo's auto-discovery, so every diagnostic binary needs an explicit `[[bin]]` block with `required-features = ["dev-harness"]`; add the file without the block and it simply will not build. CI also fails the build if any executable other than `cubby.exe` appears in the release directory.
 - **Signing happens at build time, not after** — `bundle.windows.signCommand` runs `scripts/sign-windows.ps1` on `cubby.exe` and the NSIS uninstaller *before* they are packed. Signing only the finished installer leaves an unsigned binary on disk, which is what triggered the `Behavior:Win32/Persistence.A!ml` false positive. The script no-ops locally when the `ARTIFACT_SIGNING_*` variables are unset; CI sets `CUBBY_REQUIRE_SIGNING=1` so a missing variable fails instead of silently shipping unsigned.
 - **Sign with `Invoke-ArtifactSigning`, not `trusted-signing-cli`** — the PSGallery `ArtifactSigning` module is what `Azure/artifact-signing-action@v2` wraps, so it authenticates through the same `DefaultAzureCredential` chain that picks up `azure/login`'s OIDC session. `trusted-signing-cli` cannot: `--azure-client-secret` is a required argument, and it runs `az login --service-principal` internally, which both reintroduces a long-lived secret and clobbers the OIDC session the post-build signing steps rely on.
 - **`target/<triple>/release/cubby.exe` is unsigned after a successful signed build** — Tauri patches the binary, signs it, packs it, then restores the unsigned original so the next package type starts from clean bytes (tauri-bundler's `bundle.rs` says so in a comment). Checking that file for a signature reports `NotSigned` on a perfectly good build. Verify the copy inside the installer instead: `scripts/verify-installer-signature.ps1 -Installer <setup.exe>`.
 - **A failing `signCommand` reports nothing useful** — Tauri runs it with captured stdio and discards the output on a non-zero exit, so the whole failure surfaces as `failed to bundle project: failed to run pwsh`. `sign-windows.ps1` mirrors its output to `CUBBY_SIGN_LOG` and the release workflow prints that file on failure. Check there first.
 - **`bundle.publisher` must match the Trusted Signing certificate CN** — a mismatch between the version-resource publisher and the signer weakens SmartScreen reputation. The certificate subject is `CN=Brandon South, O=Brandon South, L=Wilmore, S=ky, C=US`, so `publisher` is `Brandon South` and not a product/brand name. With it unset Tauri falls back to the identifier segment (`southforge`). To re-check the CN without Azure access, read it off a published artifact: `Get-AuthenticodeSignature <exe>` → `.SignerCertificate.Subject`.
 - **Dependabot's npm pull requests arrive with `pnpm.overrides` stripped from the lockfile** — `package.json` pins packages under `pnpm.overrides`, and Dependabot regenerates `pnpm-lock.yaml` without the matching `overrides:` stanza at the top of that file. `pnpm install --frozen-lockfile` then dies with `ERR_PNPM_LOCKFILE_CONFIG_MISMATCH` before any test runs, so a red `test` job on a `dependabot/npm_and_yarn/*` branch is usually this and not the bump itself. Maintainer edits are disabled on those branches, so the stanza cannot be restored in place: check out the branch, run `pnpm install --no-frozen-lockfile`, confirm the `overrides:` block is back at the top of `pnpm-lock.yaml`, and land the work from a maintainer branch that supersedes the pull request. Group the affected bumps together rather than one pull request per package, since they all rewrite the same lockfile and each merge invalidates the rest.
-
-## Keyboard Shortcuts
-
-| Key | Action |
-|-----|--------|
-| `Ctrl+F` | Focus search |
-| `Escape` | Close window / clear search |
-| `Enter` | Paste selected item |
-| `Shift+Enter` | Paste as plain text, or paste recognized text from an image |
-| `Ctrl+Enter` | Copy selected item without pasting |
-| `Delete` | Delete selected item |
-| `Ctrl+P` | Pin/Unpin selected item (bare letters go to type-to-search) |
-| `↑` / `↓` | Navigate items |
-
-## Tech Stack
-
-| Layer | Tech |
-|-------|------|
-| Backend | Rust, Tauri 2.x |
-| Database | SQLite via sqlx |
-| Frontend | React 18, TypeScript, Vite |
-| Styling | Tailwind CSS |
-| Icons | Lucide React |
-| Package manager | pnpm |
-| Window effects | window_vibrancy crate |
-| Clipboard | tauri-plugin-clipboard-x |
 
 ## Version Bumping
 
@@ -185,23 +158,12 @@ Then add a `## vx.y.z` section to `CHANGELOG.md`, commit, tag `vx.y.z`, and push
 ## Working Conventions
 
 ### Language
-Always respond in English, regardless of the language the user writes in. All content in this file must also be in English.
-
-### Honesty
-Always be truthful and face problems directly. Never fabricate, obscure, or work around a real issue to make things appear to work.
-- If a check fails, investigate and fix the root cause — do not delete the check or skip it.
-- If something is uncertain or unknown, say so explicitly rather than guessing with false confidence.
-- If a fix is incomplete or only partially verified, state that clearly.
-- Never claim something is working unless it has been confirmed to work.
+Respond in English, regardless of the language the user writes in. All content in this file must also be in English.
 
 ### Changelog
 Write new Cubby changelog entries and public release notes in English. Historical
 Chinese entries inherited from the fork remain for attribution, but do not add
 translations unless Cubby explicitly ships and supports that locale.
 
-### Worktrees
-When using Brandon's infrastructure, use the assigned devbox task worktree for heavy work; contributors can use their own environment. Windows-specific checks require a Windows environment; on Brandon's infrastructure, discover the existing route first; do not assume this checkout runs in PowerShell. Reuse the same worktree and cache through fixes.
-
-Remove only this task's clean, landed worktree with `git worktree remove`. If an empty directory remains on Windows, confirm it is empty before deleting it. Do not force-delete a worktree with ongoing work.
-
-This repo squash-merges PRs, so branch ancestry does not prove whether work landed. Use the account wrapper with `pr list --state merged --head <branch> --json number,headRefName,headRefOid,title`. Compare the returned `headRefOid` with the worktree tip from `git rev-parse HEAD` before removing it; a branch-name match alone does not prove later commits landed.
+### Windows checks
+Windows-specific checks need a Windows environment; do not assume this checkout runs in PowerShell.
