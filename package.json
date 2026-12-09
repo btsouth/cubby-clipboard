@@ -16,7 +16,7 @@
     "release:check": "node scripts/check-release.mjs"
   },
   "dependencies": {
-    "@tauri-apps/api": "^2.13.0",
+    "@tauri-apps/api": "~2.12.5",
     "@tauri-apps/plugin-log": "^2.10.2",
     "@tauri-apps/plugin-opener": "^2.7.3",
     "@tauri-apps/plugin-process": "^2.4.0",
