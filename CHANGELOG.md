@@ -2,6 +2,14 @@
 
 All notable Cubby Clipboard changes are documented here. PastePaw entries below Cubby's first beta are retained as upstream history and attribution.
 
+## v1.3.11
+
+### Security
+- Fixed three security issues in the library Cubby uses to read JSON data (serde_json 1.0.157, RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659).
+
+### Changed
+- Updated build and development dependencies.
+
 ## v1.3.10
 
 ### Fixed
