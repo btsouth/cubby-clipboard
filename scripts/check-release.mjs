@@ -696,7 +696,7 @@ const [pnpmLock, cargoLock] = await Promise.all([
   read('pnpm-lock.yaml'),
   read('src-tauri/Cargo.lock'),
 ]);
-const tauriApiVersion = pnpmLock.match(/^  '@tauri-apps\/api@(\d+\.\d+)\.\d+':/m)?.[1];
+const tauriApiVersion = pnpmLock.match(/^ {2}'@tauri-apps\/api@(\d+\.\d+)\.\d+':/m)?.[1];
 const tauriCrateVersion = cargoLock.match(/^name = "tauri"\nversion = "(\d+\.\d+)\.\d+"/m)?.[1];
 if (!tauriApiVersion || !tauriCrateVersion) {
   throw new Error('Could not read the @tauri-apps/api or tauri crate version from the lockfiles');
