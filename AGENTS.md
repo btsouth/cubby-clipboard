@@ -35,15 +35,10 @@ All show/hide goes through `lib.rs`. Three global atomics guard it:
 
 `position_window_near_cursor()` is the public entry point — it calls `animate_window_show()`.
 
-**Hotkey toggle logic** (both in `setup` and in `register_global_shortcut`):
-```rust
-if win.is_visible().unwrap_or(false) && win.is_focused().unwrap_or(false) {
-    animate_window_hide(&win, None);
-} else {
-    position_window_near_cursor(&win);
-}
-```
-Both places must have identical toggle logic.
+**Hotkey toggle**: the registered shortcut and the Win+V replacement both call
+`shortcuts::toggle_main_window`, which hides the flyout when it is visible and focused
+and shows it otherwise, through `request_flyout_toggle`. New entry points call that
+function instead of repeating the check.
 
 ### Cursor-anchored flyout
 The main window is a compact flyout. `animate_window_show` reads the physical
@@ -64,7 +59,7 @@ leaving no later blur event. The next invocation repositions near the current
 cursor.
 
 ### Settings
-`SettingsManager` is managed state (`app.manage(Arc::new(settings_manager))`). Access via `window.state::<Arc<SettingsManager>>().get()`. Persisted to DB. Settings changes that affect hotkey require calling `commands::register_global_shortcut` which unregisters the old shortcut and re-registers with the toggle logic.
+`SettingsManager` is managed state (`app.manage(Arc::new(settings_manager))`). Access via `window.state::<Arc<SettingsManager>>().get()`. Persisted to DB. Settings changes that affect the hotkey or Win+V call `shortcuts::register_shortcuts` (see `settings_commands.rs`), which re-registers with the shared toggle.
 
 ### IPC (Frontend → Backend)
 All commands are registered in `lib.rs` `invoke_handler!`. Frontend calls via `invoke("command_name", args)`. Commands return `Result<T, String>`.
@@ -106,6 +101,10 @@ pnpm install && pnpm dev
 pnpm run test
 ```
 
+Locally, run the checks for the part you changed. The required `test` and
+`shipped-windows` jobs in `.github/workflows/ci.yml` run the full set on every pull
+request to `main`.
+
 ## Code Style
 
 ### Rust
@@ -124,7 +123,7 @@ pnpm run test
 
 - **Removing a variable used in JSX** — TypeScript won't always catch `ReferenceError` at compile time if the variable is used inside a JSX expression that the TS compiler doesn't fully evaluate. Check relevant references when removing a variable and run the affected frontend checks.
 - **WiX MSI arm64** — both x64 and arm64 WiX MSIs are detected as x64 by komac. Use NSIS `*-setup.exe` for winget.
-- **`IS_ANIMATING` deadlock** — if a thread panics between setting `IS_ANIMATING = true` and resetting it to `false`, the window becomes permanently stuck. Reset it on every code path.
+- **`IS_ANIMATING` lock** — show and hide take it through `window_state::AnimationGuard`, which releases it on drop. A new animation path holds the guard rather than setting the flag by hand, or one missed reset leaves the flyout unable to open.
 - **`clips.content_hash` is unique (`idx_clips_hash_unique`); the insert path must still handle a failed lookup** — treating a failed lookup as "no such row" loses the capture and reports it as a constraint violation. Handle the `Err` arm explicitly rather than collapsing it with `unwrap_or(None)`. The constraint is applied by `Database::enforce_content_hash_uniqueness`, which runs *after* the encrypted-storage and clip-format migrations because those rewrite `content_hash` and can create duplicates that did not exist before.
 - **New `src/bin/*.rs` targets ship to users** — anything cargo emits into `target/<triple>/release/` gets bundled next to `cubby.exe`. `autobins = false` turns off cargo's auto-discovery, so every diagnostic binary needs an explicit `[[bin]]` block with `required-features = ["dev-harness"]`; add the file without the block and it simply will not build. CI also fails the build if any executable other than `cubby.exe` appears in the release directory.
 - **Signing happens at build time, not after** — `bundle.windows.signCommand` runs `scripts/sign-windows.ps1` on `cubby.exe` and the NSIS uninstaller *before* they are packed. Signing only the finished installer leaves an unsigned binary on disk, which is what triggered the `Behavior:Win32/Persistence.A!ml` false positive. The script no-ops locally when the `ARTIFACT_SIGNING_*` variables are unset; CI sets `CUBBY_REQUIRE_SIGNING=1` so a missing variable fails instead of silently shipping unsigned.
