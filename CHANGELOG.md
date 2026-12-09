@@ -2,6 +2,12 @@
 
 All notable Cubby Clipboard changes are documented here. PastePaw entries below Cubby's first beta are retained as upstream history and attribution.
 
+## v1.3.11
+
+### Security
+- Updated serde_json to 1.0.157, which fixes three RustSec advisories (RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659).
+- Updated the Tauri JavaScript API and other frontend and build dependencies.
+
 ## v1.3.10
 
 ### Fixed
