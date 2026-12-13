@@ -387,9 +387,7 @@ fn send_ninja_paste_as_keystrokes() -> u32 {
             let mut center_frame = None;
             for index in 0..elements.Length()? {
                 let element = elements.GetElement(index)?;
-                if element
-                    .CurrentAutomationId()?
-                    .to_string()
+                if String::from_utf16_lossy(&element.CurrentAutomationId()?)
                     .ends_with(CENTER_FRAME_SUFFIX)
                 {
                     center_frame = Some(element.CurrentBoundingRectangle()?);
