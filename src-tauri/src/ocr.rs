@@ -354,7 +354,7 @@ pub fn recognize_png(png_bytes: &[u8]) -> Result<OcrRecognition, String> {
         let line_words = line.Words().map_err(|e| e.to_string())?;
         for word_index in 0..line_words.Size().map_err(|e| e.to_string())? {
             let word = line_words.GetAt(word_index).map_err(|e| e.to_string())?;
-            let word_text = word.Text().map_err(|e| e.to_string())?.to_string();
+            let word_text = word.Text().map_err(|e| e.to_string())?.to_string_lossy();
             if word_text.is_empty() {
                 continue;
             }
@@ -369,7 +369,7 @@ pub fn recognize_png(png_bytes: &[u8]) -> Result<OcrRecognition, String> {
             });
         }
 
-        let line_text = line.Text().map_err(|e| e.to_string())?.to_string();
+        let line_text = line.Text().map_err(|e| e.to_string())?.to_string_lossy();
         if line_text.is_empty() {
             continue;
         }
