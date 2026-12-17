@@ -74,7 +74,7 @@ That script enforces:
 
 - Release metadata consistency (`pnpm run release:check`), including CSP, scoped Tauri capabilities, encrypted-storage invariants, secret-aware privacy gates, the no-`dangerouslySetInnerHTML` frontend check, and the privileged-workflow action pin check.
 - JavaScript production dependency audit (`pnpm audit --prod`).
-- Target-aware Rust advisory audit (`./scripts/audit-rust.ps1`), including the documented RSA waiver.
+- Target-aware Rust advisory audit (`./scripts/audit-rust.ps1`), including any documented waiver.
 - Frontend production build.
 - Rust tests and Clippy with warnings denied.
 

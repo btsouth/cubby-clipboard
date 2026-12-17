@@ -10,18 +10,9 @@ Cubby release candidates must pass the JavaScript production dependency audit, t
 
 The opener URL allowlist in `src-tauri/capabilities/default.json` is checked by `scripts/check-release.mjs` using the same glob defaults as `tauri-plugin-opener` (star and question-mark match slash). A pattern whose scheme or authority contains a wildcard is refused.
 
-### RUSTSEC-2023-0071 waiver
-
-`Cargo.lock` currently records `rsa 0.9.10` through SQLx's disabled optional MySQL dependency. Cubby configures SQLx with default features disabled and enables SQLite only. `cargo tree --target all` confirms that RSA is not reachable in Cubby's active dependency graph.
-
-`scripts/audit-rust.ps1` permits this one lockfile-only advisory and fails if RSA becomes reachable on any target. The waiver must be removed if SQLx stops recording the inactive package or if Cubby enables another SQLx database driver.
-
-- Reviewed: 2026-10-21
-- Next review: 2027-01-21 (or immediately if SQLx or the lockfile graph changes)
-
 ### RUSTSEC-2026-0459 waiver
 
-SQLite before 3.54.0 can return stale process memory when it opens a database beside a crafted `-wal` file with a different page size (CVE-2026-119375). The fix is in `libsqlite3-sys` 0.39. Cubby gets SQLite through SQLx, and SQLx 0.9.0, the newest release, still requires `libsqlite3-sys` below 0.38, so there is no patched version to move to yet.
+SQLite before 3.54.0 can return stale process memory when it opens a database beside a crafted `-wal` file with a different page size (CVE-2026-119375). The fix is in `libsqlite3-sys` 0.39. Cubby gets SQLite through SQLx, and SQLx 0.9.1, the newest release, still requires `libsqlite3-sys` below 0.38, so there is no patched version to move to yet.
 
 The attack needs Cubby to open a database and `-wal` pair that someone else wrote. Cubby opens two kinds of database:
 
@@ -30,8 +21,8 @@ The attack needs Cubby to open a database and `-wal` pair that someone else wrot
 
 `scripts/audit-rust.ps1` permits this advisory and fails if the Ditto import stops opening a private immutable copy. Remove the waiver as soon as SQLx accepts `libsqlite3-sys` 0.39 or newer.
 
-- Reviewed: 2026-11-14
-- Next review: 2026-12-14 (or immediately when a newer SQLx is released or Cubby opens another outside database)
+- Reviewed: 2026-12-17
+- Next review: 2027-01-17 (or immediately when a newer SQLx is released or Cubby opens another outside database)
 
 
 ## Win+V helper channel
