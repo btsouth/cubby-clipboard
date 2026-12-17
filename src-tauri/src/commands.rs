@@ -1047,7 +1047,7 @@ async fn fetch_clips_by_id(pool: &SqlitePool, ids: &[String]) -> Result<Vec<Clip
         "SELECT * FROM clips WHERE is_deleted = 0 AND uuid IN ({placeholders}) \
          ORDER BY is_pinned DESC, created_at DESC, uuid DESC"
     );
-    let mut query = sqlx::query_as::<_, Clip>(&sql);
+    let mut query = sqlx::query_as::<_, Clip>(sqlx::AssertSqlSafe(sql));
     for id in ids {
         query = query.bind(id);
     }
@@ -1081,7 +1081,7 @@ async fn fetch_ordered_clip_ids(
     let sql = format!(
         "SELECT uuid FROM clips WHERE {where_body} ORDER BY is_pinned DESC, created_at DESC, uuid DESC"
     );
-    let mut query = sqlx::query_scalar::<_, String>(&sql);
+    let mut query = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql));
     if let Some(id) = folder_id {
         query = query.bind(id);
     }
@@ -1297,9 +1297,9 @@ async fn get_clips_paged(
         let date_from = date_from.as_deref();
         let date_to = date_to.as_deref();
         collect_readable_clips(db, source_start, requested_limit, |start, count| {
-            let sql = list_sql.as_str();
+            let sql = list_sql.clone();
             async move {
-                let mut query = sqlx::query_as::<_, Clip>(sql);
+                let mut query = sqlx::query_as::<_, Clip>(sqlx::AssertSqlSafe(sql));
                 if let Some(id) = folder_id {
                     query = query.bind(id);
                 }
@@ -1784,7 +1784,7 @@ pub async fn set_clips_pinned(
         .collect::<Vec<_>>()
         .join(",");
     let sql = format!("UPDATE clips SET is_pinned = ? WHERE uuid IN ({placeholders})");
-    let mut query = sqlx::query(&sql).bind(pinned);
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(pinned);
     for id in &ids {
         query = query.bind(id);
     }
@@ -1813,7 +1813,7 @@ pub async fn move_clips_to_folder(
         .collect::<Vec<_>>()
         .join(",");
     let sql = format!("UPDATE clips SET folder_id = ? WHERE uuid IN ({placeholders})");
-    let mut query = sqlx::query(&sql).bind(folder_id);
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(folder_id);
     for id in &ids {
         query = query.bind(id);
     }
@@ -2523,31 +2523,31 @@ async fn clear_clips_in_pool(
     // "Clear unpinned" keeps what the user deliberately kept: pinned clips and
     // clips filed in a folder. Filing a clip is the only "keep this" gesture the
     // flyout's Move to folder offers, so wiping folders here lost curated clips.
-    let clip_filter = if preserve_pinned {
-        "(is_pinned = 0 AND folder_id IS NULL) OR is_deleted = 1"
+    let (image_paths_sql, delete_images_sql, delete_clips_sql) = if preserve_pinned {
+        (
+            "SELECT file_path FROM clip_images WHERE clip_uuid NOT IN (SELECT uuid FROM clips WHERE (is_pinned = 1 OR folder_id IS NOT NULL) AND is_deleted = 0)",
+            "DELETE FROM clip_images WHERE clip_uuid NOT IN (SELECT uuid FROM clips WHERE (is_pinned = 1 OR folder_id IS NOT NULL) AND is_deleted = 0)",
+            "DELETE FROM clips WHERE (is_pinned = 0 AND folder_id IS NULL) OR is_deleted = 1",
+        )
     } else {
-        "1 = 1"
+        (
+            "SELECT file_path FROM clip_images WHERE 1 = 1",
+            "DELETE FROM clip_images WHERE 1 = 1",
+            "DELETE FROM clips WHERE 1 = 1",
+        )
     };
-    let image_filter = if preserve_pinned {
-        "clip_uuid NOT IN (SELECT uuid FROM clips WHERE (is_pinned = 1 OR folder_id IS NOT NULL) AND is_deleted = 0)"
-    } else {
-        "1 = 1"
-    };
-    let image_paths_sql = format!("SELECT file_path FROM clip_images WHERE {image_filter}");
-    let delete_images_sql = format!("DELETE FROM clip_images WHERE {image_filter}");
-    let delete_clips_sql = format!("DELETE FROM clips WHERE {clip_filter}");
 
     let mut transaction = pool.begin().await.map_err(|error| error.to_string())?;
-    let image_paths: Vec<Option<String>> = sqlx::query_scalar(&image_paths_sql)
+    let image_paths: Vec<Option<String>> = sqlx::query_scalar(image_paths_sql)
         .fetch_all(&mut *transaction)
         .await
         .map_err(|error| error.to_string())?;
 
-    sqlx::query(&delete_images_sql)
+    sqlx::query(delete_images_sql)
         .execute(&mut *transaction)
         .await
         .map_err(|error| error.to_string())?;
-    let deleted = sqlx::query(&delete_clips_sql)
+    let deleted = sqlx::query(delete_clips_sql)
         .execute(&mut *transaction)
         .await
         .map_err(|error| error.to_string())?
@@ -2847,17 +2847,20 @@ pub(crate) async fn enforce_retention_in_pool(
         let flag_clips =
             format!("UPDATE clips SET full_image_expired = 1 WHERE uuid IN ({placeholders})");
 
-        let paths: Vec<Option<String>> = bind_all!(sqlx::query_scalar(&select_paths), &preserve)
-            .fetch_all(&mut *transaction)
-            .await
-            .map_err(|error| error.to_string())?;
+        let paths: Vec<Option<String>> = bind_all!(
+            sqlx::query_scalar(sqlx::AssertSqlSafe(select_paths)),
+            &preserve
+        )
+        .fetch_all(&mut *transaction)
+        .await
+        .map_err(|error| error.to_string())?;
         preserved_paths = paths.into_iter().flatten().collect();
 
-        bind_all!(sqlx::query(&delete_images), &preserve)
+        bind_all!(sqlx::query(sqlx::AssertSqlSafe(delete_images)), &preserve)
             .execute(&mut *transaction)
             .await
             .map_err(|error| error.to_string())?;
-        bind_all!(sqlx::query(&flag_clips), &preserve)
+        bind_all!(sqlx::query(sqlx::AssertSqlSafe(flag_clips)), &preserve)
             .execute(&mut *transaction)
             .await
             .map_err(|error| error.to_string())?;
@@ -2881,17 +2884,20 @@ pub(crate) async fn enforce_retention_in_pool(
         let delete_images = format!("DELETE FROM clip_images WHERE clip_uuid IN ({placeholders})");
         let delete_clips = format!("DELETE FROM clips WHERE uuid IN ({placeholders})");
 
-        let paths: Vec<Option<String>> = bind_all!(sqlx::query_scalar(&select_paths), &candidates)
-            .fetch_all(&mut *transaction)
-            .await
-            .map_err(|error| error.to_string())?;
+        let paths: Vec<Option<String>> = bind_all!(
+            sqlx::query_scalar(sqlx::AssertSqlSafe(select_paths)),
+            &candidates
+        )
+        .fetch_all(&mut *transaction)
+        .await
+        .map_err(|error| error.to_string())?;
         deleted_paths = paths.into_iter().flatten().collect();
 
-        bind_all!(sqlx::query(&delete_images), &candidates)
+        bind_all!(sqlx::query(sqlx::AssertSqlSafe(delete_images)), &candidates)
             .execute(&mut *transaction)
             .await
             .map_err(|error| error.to_string())?;
-        deleted = bind_all!(sqlx::query(&delete_clips), &candidates)
+        deleted = bind_all!(sqlx::query(sqlx::AssertSqlSafe(delete_clips)), &candidates)
             .execute(&mut *transaction)
             .await
             .map_err(|error| error.to_string())?
@@ -2917,10 +2923,10 @@ fn placeholders(count: usize) -> String {
 /// Bind the four retention parameters (age window twice, overflow cap twice) in
 /// the order the retention `WHERE` clauses expect.
 fn bind_retention<'q, O>(
-    query: sqlx::query::QueryScalar<'q, sqlx::Sqlite, O, sqlx::sqlite::SqliteArguments<'q>>,
+    query: sqlx::query::QueryScalar<'q, sqlx::Sqlite, O, sqlx::sqlite::SqliteArguments>,
     max_items: i64,
     auto_delete_days: i64,
-) -> sqlx::query::QueryScalar<'q, sqlx::Sqlite, O, sqlx::sqlite::SqliteArguments<'q>> {
+) -> sqlx::query::QueryScalar<'q, sqlx::Sqlite, O, sqlx::sqlite::SqliteArguments> {
     query
         .bind(auto_delete_days)
         .bind(auto_delete_days)
@@ -2968,26 +2974,35 @@ pub async fn remove_duplicate_clips(db: tauri::State<'_, Arc<Database>>) -> Resu
 /// collected first — the same order retention and hard-delete already use.
 async fn remove_duplicate_clips_in_database(db: &Database) -> Result<i64, String> {
     let pool = &db.pool;
-    let duplicate_filter = r#"
-        is_pinned = 0
-          AND id NOT IN (
-            SELECT MIN(id)
-            FROM clips
-            WHERE is_deleted = 0
-            GROUP BY content_hash
-          )
+    let select_paths = r#"
+        SELECT file_path FROM clip_images WHERE clip_uuid IN (
+            SELECT uuid FROM clips WHERE
+                is_pinned = 0
+                  AND id NOT IN (
+                    SELECT MIN(id)
+                    FROM clips
+                    WHERE is_deleted = 0
+                    GROUP BY content_hash
+                  )
+        )
     "#;
-    let select_paths = format!(
-        "SELECT file_path FROM clip_images WHERE clip_uuid IN (SELECT uuid FROM clips WHERE {duplicate_filter})"
-    );
-    let delete_clips = format!("DELETE FROM clips WHERE {duplicate_filter}");
+    let delete_clips = r#"
+        DELETE FROM clips WHERE
+            is_pinned = 0
+              AND id NOT IN (
+                SELECT MIN(id)
+                FROM clips
+                WHERE is_deleted = 0
+                GROUP BY content_hash
+              )
+    "#;
 
     let mut transaction = pool.begin().await.map_err(|e| e.to_string())?;
-    let image_paths: Vec<Option<String>> = sqlx::query_scalar(&select_paths)
+    let image_paths: Vec<Option<String>> = sqlx::query_scalar(select_paths)
         .fetch_all(&mut *transaction)
         .await
         .map_err(|e| e.to_string())?;
-    let deleted = sqlx::query(&delete_clips)
+    let deleted = sqlx::query(delete_clips)
         .execute(&mut *transaction)
         .await
         .map_err(|e| e.to_string())?
@@ -3178,8 +3193,9 @@ async fn get_bulk_copy_text_in_database(
              FROM clips \
              WHERE is_deleted = 0 AND uuid IN ({placeholders})"
         );
-        let mut query =
-            sqlx::query_as::<_, (String, String, Option<Vec<u8>>, Option<String>)>(&sql);
+        let mut query = sqlx::query_as::<_, (String, String, Option<Vec<u8>>, Option<String>)>(
+            sqlx::AssertSqlSafe(sql),
+        );
         for id in chunk {
             query = query.bind(id);
         }
