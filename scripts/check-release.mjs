@@ -636,8 +636,8 @@ if (defaultSkipLikelySecrets === 'true' && !/on by default/i.test(settingsPanelS
   throw new Error('Settings copy must say secret heuristics are on by default');
 }
 
-if (!securityDoc.includes('RUSTSEC-2023-0071')) {
-  throw new Error('SECURITY.md must document the reviewed RSA advisory waiver');
+if (!securityDoc.includes('RUSTSEC-2026-0459')) {
+  throw new Error('SECURITY.md must document the reviewed SQLite advisory waiver');
 }
 
 const reviewed = securityDoc.match(/^- Reviewed:\s*(\d{4}-\d{2}-\d{2})\s*$/m)?.[1];
@@ -646,7 +646,7 @@ const today = new Date().toISOString().slice(0, 10);
 
 if (!reviewed || !nextReview || nextReview < today) {
   throw new Error(
-    'SECURITY.md must contain current reviewed and next-review dates for the RSA waiver',
+    'SECURITY.md must contain current reviewed and next-review dates for the active advisory waiver',
   );
 }
 

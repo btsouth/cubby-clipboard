@@ -1798,7 +1798,7 @@ async fn adopt_live_image(
     Ok(true)
 }
 
-async fn add_column_if_missing(pool: &SqlitePool, sql: &str) -> Result<(), sqlx::Error> {
+async fn add_column_if_missing(pool: &SqlitePool, sql: &'static str) -> Result<(), sqlx::Error> {
     match sqlx::query(sql).execute(pool).await {
         Ok(_) => Ok(()),
         Err(e) => {
