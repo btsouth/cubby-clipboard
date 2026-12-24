@@ -43,7 +43,7 @@ static ROLLING_BACKUP_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new
 /// and that copy could not be removed. Keyed by path so one database's purge
 /// never changes how another is refreshed.
 static ROLLING_BACKUP_MUST_REPLACE: parking_lot::Mutex<Vec<PathBuf>> =
-    parking_lot::const_mutex(Vec::new());
+    parking_lot::Mutex::new(Vec::new());
 
 #[derive(Clone)]
 pub struct Database {
